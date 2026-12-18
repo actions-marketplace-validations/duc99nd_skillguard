@@ -1,0 +1,73 @@
+name: "SkillGuard Security Scan"
+description: "Scan AI Agent Skills (SKILL.md, AGENTS.md, CLAUDE.md) and MCP server configs for supply-chain and prompt-injection risks."
+author: "duc99nd"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  path:
+    description: "File or directory path to scan"
+    required: false
+    default: "."
+  fail-on:
+    description: "Fail the workflow if any finding meets or exceeds this severity (critical, high, medium, low, none)"
+    required: false
+    default: "high"
+  min-severity:
+    description: "Minimum severity to report (low, medium, high, critical)"
+    required: false
+    default: "low"
+  exclude-rules:
+    description: "Comma-separated rule IDs to exclude (e.g. SG-025)"
+    required: false
+    default: ""
+  upload-sarif:
+    description: "Upload SARIF 2.1.0 results to GitHub Code Scanning"
+    required: false
+    default: "false"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Build skillguard
+      shell: bash
+      run: cargo build --release --manifest-path "${{ github.action_path }}/Cargo.toml"
+
+    - name: Run skillguard scan
+      id: scan
+      shell: bash
+      env:
+        SG_PATH: ${{ inputs.path }}
+        SG_FAIL_ON: ${{ inputs.fail-on }}
+        SG_MIN_SEV: ${{ inputs.min-severity }}
+        SG_EXCLUDE: ${{ inputs.exclude-rules }}
+        SG_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
+      run: |
+        BIN="${{ github.action_path }}/target/release/skillguard"
+        ARGS=(scan "$SG_PATH" --fail-on "$SG_FAIL_ON" --min-severity "$SG_MIN_SEV")
+        if [ -n "$SG_EXCLUDE" ]; then
+          ARGS+=(--exclude-rule "$SG_EXCLUDE")
+        fi
+
+        if [ "$SG_UPLOAD_SARIF" = "true" ]; then
+          "$BIN" "${ARGS[@]}" --format sarif --output skillguard.sarif || EXIT_CODE=$?
+          "$BIN" scan "$SG_PATH" --min-severity "$SG_MIN_SEV" --fail-on none ${SG_EXCLUDE:+--exclude-rule "$SG_EXCLUDE"} || true
+          echo "exit_code=${EXIT_CODE:-0}" >> "$GITHUB_OUTPUT"
+        else
+          "$BIN" "${ARGS[@]}"
+        fi
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: always() && inputs.upload-sarif == 'true' && hashFiles('skillguard.sarif') != ''
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: skillguard.sarif
+
+    - name: Enforce failure threshold
+      if: inputs.upload-sarif == 'true' && steps.scan.outputs.exit_code != '0'
+      shell: bash
+      run: exit "${{ steps.scan.outputs.exit_code }}"

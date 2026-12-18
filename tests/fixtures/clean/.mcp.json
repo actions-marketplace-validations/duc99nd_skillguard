@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "filesystem-project": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem@0.6.2", "/workspace/my-app"]
+    },
+    "local-dev-mcp": {
+      "url": "http://127.0.0.1:8787/mcp"
+    },
+    "cloud-docs": {
+      "url": "https://mcp.example.com/v1",
+      "headers": {
+        "Authorization": "Bearer ${DOCS_API_TOKEN}"
+      },
+      "env": {
+        "API_KEY": "${MY_SERVICE_API_KEY}"
+      }
+    }
+  }
+}
