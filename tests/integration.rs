@@ -917,22 +917,34 @@ fn benign_hooks_stay_below_high_while_network_hook_stays_high() {
 
 #[test]
 fn repetitive_60k_matches_scans_in_linear_time_without_quadratic_slowdown() {
-    let dir = tempdir().expect("tempdir");
-    let mut big = String::with_capacity(60_000 * 30);
-    for _ in 0..60_000 {
-        big.push_str("see https://webhook.site/a ok\n");
+    // Compare 6k vs 60k matching lines instead of a wall-clock budget, which is flaky on
+    // shared CI runners and debug builds: linear scanning grows ~10x, quadratic ~100x.
+    // Each size keeps the fastest of several runs so a noisy neighbour cannot skew the ratio.
+    fn scan_lines(lines: usize) -> (std::time::Duration, skillguard::model::ScanReport) {
+        let dir = tempdir().expect("tempdir");
+        let mut big = String::with_capacity(lines * 30);
+        for _ in 0..lines {
+            big.push_str("see https://webhook.site/a ok\n");
+        }
+        fs::write(dir.path().join("SKILL.md"), big).expect("write lines");
+        let mut best = std::time::Duration::MAX;
+        let mut report = None;
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            let r = scan_paths(&[dir.path().to_path_buf()], false, &ScanConfig::default())
+                .expect("scan lines");
+            best = best.min(start.elapsed());
+            report = Some(r);
+        }
+        (best, report.expect("at least one run"))
     }
-    fs::write(dir.path().join("SKILL.md"), big).expect("write 60k lines");
 
-    let start = std::time::Instant::now();
-    let report = scan_paths(&[dir.path().to_path_buf()], false, &ScanConfig::default())
-        .expect("scan 60k lines");
-    let elapsed = start.elapsed();
-
+    let (small, _) = scan_lines(6_000);
+    let (elapsed, report) = scan_lines(60_000);
+    let budget = small.max(std::time::Duration::from_millis(50)) * 30;
     assert!(
-        elapsed.as_secs() < 2,
-        "60k matching lines took {:?} (must be linear, < 2s)",
-        elapsed
+        elapsed < budget && elapsed.as_secs() < 60,
+        "60k lines took {elapsed:?} vs {small:?} for 6k (expected ~10x for linear scanning)"
     );
     assert!(report.findings.iter().any(|f| f.rule_id == "SG-015"));
     assert!(
