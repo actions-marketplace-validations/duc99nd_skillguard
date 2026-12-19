@@ -22,6 +22,14 @@ inputs:
     description: "Comma-separated rule IDs to exclude (e.g. SG-025)"
     required: false
     default: ""
+  exclude-paths:
+    description: "Comma-separated path segments or globs to exclude (e.g. tests/fixtures)"
+    required: false
+    default: ""
+  allow-inline-ignore:
+    description: "Honor explicit inline `skillguard-ignore: SG-XXX` directives (default false for untrusted content)"
+    required: false
+    default: "false"
   upload-sarif:
     description: "Upload SARIF 2.1.0 results to GitHub Code Scanning"
     required: false
@@ -31,11 +39,11 @@ runs:
   using: "composite"
   steps:
     - name: Setup Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
     - name: Build skillguard
       shell: bash
-      run: cargo build --release --manifest-path "${{ github.action_path }}/Cargo.toml"
+      run: cargo build --release --locked --manifest-path "${{ github.action_path }}/Cargo.toml"
 
     - name: Run skillguard scan
       id: scan
@@ -44,26 +52,36 @@ runs:
         SG_PATH: ${{ inputs.path }}
         SG_FAIL_ON: ${{ inputs.fail-on }}
         SG_MIN_SEV: ${{ inputs.min-severity }}
-        SG_EXCLUDE: ${{ inputs.exclude-rules }}
+        SG_EXCLUDE_RULES: ${{ inputs.exclude-rules }}
+        SG_EXCLUDE_PATHS: ${{ inputs.exclude-paths }}
+        SG_ALLOW_INLINE: ${{ inputs.allow-inline-ignore }}
         SG_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
       run: |
         BIN="${{ github.action_path }}/target/release/skillguard"
-        ARGS=(scan "$SG_PATH" --fail-on "$SG_FAIL_ON" --min-severity "$SG_MIN_SEV")
-        if [ -n "$SG_EXCLUDE" ]; then
-          ARGS+=(--exclude-rule "$SG_EXCLUDE")
+        ARGS=(scan "$SG_PATH" --base-dir "$GITHUB_WORKSPACE" --fail-on "$SG_FAIL_ON" --min-severity "$SG_MIN_SEV")
+        if [ -n "$SG_EXCLUDE_RULES" ]; then
+          ARGS+=(--exclude-rule "$SG_EXCLUDE_RULES")
+        fi
+        if [ -n "$SG_EXCLUDE_PATHS" ]; then
+          ARGS+=(--exclude-path "$SG_EXCLUDE_PATHS")
+        fi
+        if [ "$SG_ALLOW_INLINE" = "true" ]; then
+          ARGS+=(--allow-inline-ignore)
+        fi
+        if [ "$SG_UPLOAD_SARIF" = "true" ]; then
+          ARGS+=(--sarif-output skillguard.sarif)
         fi
 
-        if [ "$SG_UPLOAD_SARIF" = "true" ]; then
-          "$BIN" "${ARGS[@]}" --format sarif --output skillguard.sarif || EXIT_CODE=$?
-          "$BIN" scan "$SG_PATH" --min-severity "$SG_MIN_SEV" --fail-on none ${SG_EXCLUDE:+--exclude-rule "$SG_EXCLUDE"} || true
-          echo "exit_code=${EXIT_CODE:-0}" >> "$GITHUB_OUTPUT"
-        else
-          "$BIN" "${ARGS[@]}"
+        EXIT_CODE=0
+        "$BIN" "${ARGS[@]}" || EXIT_CODE=$?
+        echo "exit_code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
+        if [ "$SG_UPLOAD_SARIF" != "true" ]; then
+          exit "$EXIT_CODE"
         fi
 
     - name: Upload SARIF to GitHub Code Scanning
       if: always() && inputs.upload-sarif == 'true' && hashFiles('skillguard.sarif') != ''
-      uses: github/codeql-action/upload-sarif@v3
+      uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
       with:
         sarif_file: skillguard.sarif
 

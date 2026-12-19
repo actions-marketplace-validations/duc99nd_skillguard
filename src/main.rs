@@ -1,8 +1,8 @@
 use clap::Parser;
-use skillguard::cli::{Cli, Command, RulesFormat};
+use skillguard::cli::{Cli, Command, OutputFormat, RulesFormat};
 use skillguard::output::{self, json, text};
 use skillguard::rules::{ScanConfig, all_rules};
-use skillguard::scan_paths_with_excludes;
+use skillguard::scan_paths_with_options;
 use std::collections::HashSet;
 use std::fs;
 use std::io::IsTerminal;
@@ -19,15 +19,14 @@ fn main() -> ExitCode {
                 .filter(|r| !r.is_empty())
                 .collect();
 
-            let config = ScanConfig {
-                min_severity: args.min_severity,
-                excluded_rules,
-            };
+            let config =
+                ScanConfig::new(args.min_severity, excluded_rules, args.allow_inline_ignore);
 
-            let report = match scan_paths_with_excludes(
+            let report = match scan_paths_with_options(
                 &args.paths,
                 args.include_all,
                 &args.exclude_paths,
+                args.base_dir.as_deref(),
                 &config,
             ) {
                 Ok(report) => report,
@@ -60,7 +59,26 @@ fn main() -> ExitCode {
                 }
             }
 
+            if let Some(sarif_path) = args.sarif_output {
+                let sarif = output::render_report(&report, OutputFormat::Sarif, false);
+                if let Err(err) = fs::write(&sarif_path, &sarif) {
+                    eprintln!(
+                        "skillguard error: failed to write SARIF {}: {err}",
+                        sarif_path.display()
+                    );
+                    return ExitCode::from(2);
+                }
+            }
+
             if report.exceeds_threshold(args.fail_on.to_severity()) {
+                if let Some(min_fail) = args.fail_on.to_severity() {
+                    if !report.findings.iter().any(|f| f.severity >= min_fail) {
+                        eprintln!(
+                            "skillguard note: hidden finding(s) below --min-severity {} met or exceeded --fail-on {}",
+                            args.min_severity, min_fail
+                        );
+                    }
+                }
                 ExitCode::from(1)
             } else {
                 ExitCode::SUCCESS

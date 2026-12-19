@@ -1,4 +1,5 @@
 use crate::model::{RuleMeta, ScanReport, Severity};
+use crate::normalize::sanitize_for_display;
 use std::fmt::Write;
 
 const RESET: &str = "\x1b[0m";
@@ -31,9 +32,15 @@ pub fn render(report: &ScanReport, color: bool) -> String {
     let reset = if color { RESET } else { "" };
     let green = if color { GREEN_BOLD } else { "" };
 
+    let suppressed_suffix = if report.suppressed_count > 0 {
+        format!(" ({} suppressed)", report.suppressed_count)
+    } else {
+        String::new()
+    };
+
     let _ = writeln!(
         out,
-        "{header_style}skillguard v{}{reset} — scanned {} file(s)",
+        "{header_style}skillguard v{}{reset} — scanned {} file(s){suppressed_suffix}",
         report.version, report.files_scanned
     );
 
@@ -44,29 +51,35 @@ pub fn render(report: &ScanReport, color: bool) -> String {
 
     let _ = writeln!(out);
     for finding in &report.findings {
+        let safe_file = sanitize_for_display(&finding.file);
+        let safe_snippet = sanitize_for_display(&finding.snippet);
+        let safe_message = sanitize_for_display(&finding.message);
+        let safe_title = sanitize_for_display(&finding.title);
+        let safe_remediation = sanitize_for_display(&finding.remediation);
+
         let _ = writeln!(
             out,
             "{} {header_style}{}{reset} {} ({})",
             badge(finding.severity, color),
             finding.rule_id,
-            finding.title,
+            safe_title,
             finding.cwe
         );
         let _ = writeln!(
             out,
             "  {dim}-->{reset} {}:{}:{}",
-            finding.file, finding.line, finding.column
+            safe_file, finding.line, finding.column
         );
-        let _ = writeln!(out, "  {dim} | {reset} {}", finding.snippet);
-        let _ = writeln!(out, "  {dim}why:{reset} {}", finding.message);
-        let _ = writeln!(out, "  {dim}fix:{reset} {}", finding.remediation);
+        let _ = writeln!(out, "  {dim} | {reset} {}", safe_snippet);
+        let _ = writeln!(out, "  {dim}why:{reset} {}", safe_message);
+        let _ = writeln!(out, "  {dim}fix:{reset} {}", safe_remediation);
         let _ = writeln!(out);
     }
 
     let s = &report.summary;
     let _ = writeln!(
         out,
-        "{header_style}Summary:{reset} {} finding(s) — critical: {}, high: {}, medium: {}, low: {}",
+        "{header_style}Summary:{reset} {} finding(s) — critical: {}, high: {}, medium: {}, low: {}{suppressed_suffix}",
         s.total, s.critical, s.high, s.medium, s.low
     );
     out

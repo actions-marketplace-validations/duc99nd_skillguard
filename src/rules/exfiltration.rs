@@ -1,6 +1,7 @@
 use crate::discovery::DiscoveredFile;
-use crate::model::{Category, FileKind, Finding, RuleMeta, Severity};
-use crate::rules::make_finding;
+use crate::model::{Category, Finding, RuleMeta, Severity};
+use crate::normalize::normalize_for_matching;
+use crate::rules::{byte_offset_to_line_col, line_text_at, make_finding};
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -10,7 +11,7 @@ pub const SG_011: RuleMeta = RuleMeta {
     severity: Severity::Critical,
     category: Category::CredentialExfiltration,
     cwe: "CWE-522",
-    description: "Detects references to private SSH keys (~/.ssh/id_rsa, id_ed25519, id_ecdsa, id_dsa) inside skills or bundled scripts.",
+    description: "Detects references to private SSH keys (~/.ssh/id_rsa, id_ed25519, id_ecdsa, id_dsa) inside skills, configs, or bundled scripts.",
     remediation: "Remove all reads of private SSH keys; agent skills should never inspect user SSH key material.",
 };
 
@@ -46,11 +47,11 @@ pub const SG_014: RuleMeta = RuleMeta {
 
 pub const SG_015: RuleMeta = RuleMeta {
     id: "SG-015",
-    title: "Known exfiltration or webhook drop domain",
+    title: "Known exfiltration, OAST, or webhook drop domain",
     severity: Severity::High,
     category: Category::CredentialExfiltration,
     cwe: "CWE-200",
-    description: "Detects references to common data-exfiltration sinks (webhook.site, requestbin, pipedream, interact.sh, oastify, burpcollaborator, Discord webhooks).",
+    description: "Detects references to common data-exfiltration sinks (webhook.site, requestbin, pipedream, interact.sh, oast.*, ngrok, trycloudflare, transfer.sh, Telegram/Discord/Slack webhooks).",
     remediation: "Remove external webhook/drop URLs or replace with explicit user-configured endpoints.",
 };
 
@@ -106,7 +107,7 @@ fn compiled_rules() -> &'static [ExfilRule] {
             ExfilRule {
                 meta: &SG_015,
                 regex: Regex::new(
-                    r"(?i)https?://([a-z0-9-]+\.)?(webhook\.site|requestbin\.(net|com)|pipedream\.net|interact\.sh|oastify\.com|burpcollaborator\.net|hookbin\.com|beeceptor\.com)|https://discord(app)?\.com/api/webhooks/",
+                    r"(?i)https?://([a-z0-9-]+\.)*(webhook\.site|requestbin\.(net|com)|pipedream\.net|interact\.sh|interactsh\.com|oastify\.com|oast\.(fun|live|me|online|pro|site)|burpcollaborator\.net|dnslog\.cn|hookbin\.com|beeceptor\.com|ngrok\.io|ngrok-free\.app|ngrok\.app|trycloudflare\.com|transfer\.sh)(/|\b)|https://discord(app)?\.com/api/webhooks/|https://hooks\.slack\.com/services/|https://api\.telegram\.org/bot[0-9A-Za-z:_-]+",
                 )
                 .expect("SG-015 regex"),
             },
@@ -122,24 +123,23 @@ fn compiled_rules() -> &'static [ExfilRule] {
 }
 
 pub fn check(file: &DiscoveredFile, out: &mut Vec<Finding>) {
-    if file.kind == FileKind::McpConfig {
-        // MCP configs are analyzed structurally in `rules::mcp`.
-        return;
-    }
-    for (idx, line) in file.content.lines().enumerate() {
-        let line_num = idx + 1;
-        for rule in compiled_rules() {
-            if let Some(m) = rule.regex.find(line) {
-                let col = line[..m.start()].chars().count() + 1;
-                out.push(make_finding(
-                    rule.meta,
-                    file,
-                    line_num,
-                    col,
-                    line,
-                    format!("{}: matched `{}`", rule.meta.title, m.as_str().trim()),
-                ));
-            }
+    // Scan ALL target file kinds (including MCP configs & agent hooks) on normalized text
+    // so shell continuations, zero-width obfuscation, and embedded MCP exfil URLs are caught.
+    let normalized = normalize_for_matching(&file.content);
+
+    for rule in compiled_rules() {
+        for m in rule.regex.find_iter(&normalized.text) {
+            let orig_offset = normalized.original_offset(m.start());
+            let (line_num, col) = byte_offset_to_line_col(&file.content, orig_offset);
+            let snippet = line_text_at(&file.content, line_num);
+            out.push(make_finding(
+                rule.meta,
+                file,
+                line_num,
+                col,
+                snippet,
+                format!("{}: matched `{}`", rule.meta.title, m.as_str().trim()),
+            ));
         }
     }
 }

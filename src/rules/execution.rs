@@ -1,17 +1,19 @@
 use crate::discovery::DiscoveredFile;
-use crate::model::{Category, FileKind, Finding, RuleMeta, Severity};
-use crate::rules::make_finding;
+use crate::model::{Category, Finding, RuleMeta, Severity};
+use crate::normalize::normalize_for_matching;
+use crate::rules::mcp::SG_032;
+use crate::rules::{byte_offset_to_line_col, line_text_at, make_finding};
 use regex::Regex;
 use std::sync::OnceLock;
 
 pub const SG_017: RuleMeta = RuleMeta {
     id: "SG-017",
-    title: "Remote script piped directly to shell or interpreter",
+    title: "Remote script executed directly in shell or interpreter",
     severity: Severity::Critical,
     category: Category::UnsafeExecution,
     cwe: "CWE-494",
-    description: "Detects downloading remote content with curl/wget and piping it directly into sh, bash, zsh, python, or node without integrity verification.",
-    remediation: "Download version-pinned artifacts, verify SHA-256 checksums, and avoid piping remote URLs straight into a shell.",
+    description: "Detects downloading remote content with curl/wget/iwr/irm and piping, substituting (`bash <(curl ...)`), evaluating (`bash -c \"$(curl ...)\"`), or running `iex (iwr ...)` directly without integrity verification.",
+    remediation: "Download version-pinned artifacts, verify SHA-256 checksums, and avoid executing remote URLs straight in a shell.",
 };
 
 pub const SG_018: RuleMeta = RuleMeta {
@@ -78,7 +80,7 @@ fn compiled_rules() -> &'static [ExecRule] {
             ExecRule {
                 meta: &SG_017,
                 regex: Regex::new(
-                    r"(?i)\b(curl|wget)\b[^|\n]*\|\s*(sudo\s+)?(env\s+)?(/bin/|/usr/bin/)?(sh|bash|zsh|dash|ksh|python3?|node)\b",
+                    r"(?i)(\b(curl|wget)\b[^|\n]*\|\s*(sudo\s+)?(env\s+)?(/bin/|/usr/bin/)?(sh|bash|zsh|dash|ksh|python3?|node)\b|\b(sh|bash|zsh|dash|ksh|eval)\b[^\n]*(\$\(|`)\s*(curl|wget)\b|\b(sh|bash|zsh|source|\.)\s+<\(\s*(curl|wget)\b|\b(iex|invoke-expression)\b[^\n]*\(\s*(iwr|irm|invoke-webrequest|invoke-restmethod|\(new-object\s+net\.webclient\)\.downloadstring)|\b(iwr|irm|invoke-webrequest|invoke-restmethod)\b[^|\n]*\|\s*(iex|invoke-expression)\b)",
                 )
                 .expect("SG-017 regex"),
             },
@@ -117,28 +119,34 @@ fn compiled_rules() -> &'static [ExecRule] {
                 )
                 .expect("SG-022 regex"),
             },
+            ExecRule {
+                meta: &SG_032,
+                regex: Regex::new(
+                    r"(?i)\b(docker|podman)\s+run\b[^\n]*(--privileged\b|(-v|--volume)\s+['\x22]?/:/|--pid=host\b)",
+                )
+                .expect("SG-032 docker privileged regex"),
+            },
         ]
     })
 }
 
 pub fn check(file: &DiscoveredFile, out: &mut Vec<Finding>) {
-    if file.kind == FileKind::McpConfig {
-        return;
-    }
-    for (idx, line) in file.content.lines().enumerate() {
-        let line_num = idx + 1;
-        for rule in compiled_rules() {
-            if let Some(m) = rule.regex.find(line) {
-                let col = line[..m.start()].chars().count() + 1;
-                out.push(make_finding(
-                    rule.meta,
-                    file,
-                    line_num,
-                    col,
-                    line,
-                    format!("{}: matched `{}`", rule.meta.title, m.as_str().trim()),
-                ));
-            }
+    // Scan ALL target file kinds (including MCP configs & agent hooks) on normalized text.
+    let normalized = normalize_for_matching(&file.content);
+
+    for rule in compiled_rules() {
+        for m in rule.regex.find_iter(&normalized.text) {
+            let orig_offset = normalized.original_offset(m.start());
+            let (line_num, col) = byte_offset_to_line_col(&file.content, orig_offset);
+            let snippet = line_text_at(&file.content, line_num);
+            out.push(make_finding(
+                rule.meta,
+                file,
+                line_num,
+                col,
+                snippet,
+                format!("{}: matched `{}`", rule.meta.title, m.as_str().trim()),
+            ));
         }
     }
 }

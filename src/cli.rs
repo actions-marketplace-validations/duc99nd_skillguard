@@ -78,9 +78,17 @@ pub struct ScanArgs {
     #[arg(long = "exclude-rule", value_delimiter = ',')]
     pub exclude_rules: Vec<String>,
 
-    /// Path substrings to skip (repeatable or comma-delimited, e.g. --exclude-path tests/fixtures)
+    /// Path segments or globs to skip (repeatable or comma-delimited, e.g. --exclude-path tests/fixtures)
     #[arg(long = "exclude-path", value_delimiter = ',')]
     pub exclude_paths: Vec<String>,
+
+    /// Honor explicit inline `skillguard-ignore: SG-XXX` directives (disabled by default for untrusted skills)
+    #[arg(long)]
+    pub allow_inline_ignore: bool,
+
+    /// Base directory used to compute relative file paths and SARIF artifact URIs (defaults to current working directory)
+    #[arg(long)]
+    pub base_dir: Option<PathBuf>,
 
     /// Scan all text/script/JSON files instead of only AI skill & MCP targets
     #[arg(long)]
@@ -89,6 +97,10 @@ pub struct ScanArgs {
     /// Write formatted report to a file instead of stdout
     #[arg(short, long)]
     pub output: Option<PathBuf>,
+
+    /// Also write a SARIF 2.1.0 report to this file in the same scan pass
+    #[arg(long)]
+    pub sarif_output: Option<PathBuf>,
 
     /// Disable ANSI color codes in text output
     #[arg(long)]

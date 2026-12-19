@@ -1,5 +1,10 @@
 # skillguard
 
+[![CI](https://github.com/duc99nd/skillguard/actions/workflows/ci.yml/badge.svg)](https://github.com/duc99nd/skillguard/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/duc99nd/skillguard?color=2563eb)](https://github.com/duc99nd/skillguard/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Sponsor](https://img.shields.io/github/sponsors/duc99nd?label=Sponsor&logo=githubsponsors&color=ea4aaa)](https://github.com/sponsors/duc99nd)
+
 **Fast static security scanner for AI Agent Skills (`SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `.cursorrules`) and MCP server configurations (`mcp.json`).**
 
 Built in Rust as a single, zero-runtime binary with linear-time pattern matching, Unicode codepoint inspection, structural MCP JSON analysis, and native **SARIF 2.1.0** output for GitHub Code Scanning.
@@ -10,11 +15,12 @@ Built in Rust as a single, zero-runtime binary with linear-time pattern matching
 
 Developers install third-party Agent Skills and MCP server configs every day across Claude Code, Codex, Cursor, Windsurf, and Antigravity. Unlike traditional code dependencies, skill files and MCP configs routinely bypass code review and static analyzers — making them prime targets for:
 
-- **Invisible Unicode smuggling** (Trojan Source Bidi overrides `U+202E`, invisible Unicode Tag Block payloads `U+E0000..U+E007F`, zero-width obfuscation)
-- **Hidden prompt injection** (override/jailbreak directives, stealth "do not tell the user" commands, directives buried in HTML comments)
-- **Credential & secret exfiltration** (SSH keys, AWS/Kube/gcloud credentials, `~/.config/gh/hosts.yml`, `.env` uploads to webhook sinks)
-- **Unsafe remote execution** (`curl | bash`, `base64 -d | sh`, reverse shells, destructive `rm -rf ~`)
-- **MCP supply-chain misconfigurations** (hardcoded API keys in `mcp.json`, cleartext remote `http://` endpoints, unpinned `npx -y` runners, root `/` filesystem exposure, blanket `autoApprove: ["*"]`)
+- **Invisible Unicode smuggling & homoglyphs** (Trojan Source Bidi overrides `U+202E`, invisible Unicode Tag Block `U+E0000..U+E007F`, Variation Selector emoji smuggling `U+E0100..U+E01EF`, zero-width/soft-hyphen obfuscation, mixed-script Cyrillic/Greek homoglyphs)
+- **Hidden prompt injection** (multiline & normalized override/jailbreak directives, stealth "do not tell the user" commands, directives buried in HTML comments, untrusted `skillguard-ignore` tampering)
+- **Credential & secret exfiltration** (SSH keys, AWS/Kube/gcloud credentials, `~/.config/gh/hosts.yml`, `.env` uploads to webhook/OAST/ngrok/Telegram/Slack sinks)
+- **Unsafe remote execution & container escape** (`curl | bash`, `bash -c "$(curl ...)"`, `bash <(curl ...)`, PowerShell `iex (iwr ...)`, `base64 -d | sh`, reverse shells, `docker run --privileged -v /:/host`)
+- **MCP, hooks & agent config risks** (JSONC `.vscode/mcp.json`, nested `~/.claude.json`, Codex `.codex/config.toml`, `.claude/settings.json` `permissions.allow: ["Bash(*)"]`, `hooks.json`, `SKILL.md` frontmatter `allowed-tools`, hardcoded API keys, cleartext `http://`, unpinned `npx -y`, `node -e`/`python -c` wrappers, root `/` FS exposure)
+- **Fail-closed scan integrity** (never silently skips invalid UTF-8, NUL-byte smuggling, >2 MiB padding evasion, malformed JSONC, or external symlinks; terminal-safe ANSI & Bidi output escaping)
 
 `skillguard` scans all of these offline in milliseconds with **zero network calls** and **zero LLM tokens**.
 
@@ -22,7 +28,13 @@ Developers install third-party Agent Skills and MCP server configs every day acr
 
 ## Installation
 
-### From source (Rust 1.85+)
+### From GitHub (Rust 1.85+)
+
+```bash
+cargo install --git https://github.com/duc99nd/skillguard --tag v0.1.0
+```
+
+### From a local checkout
 
 ```bash
 cargo install --path .
@@ -49,7 +61,7 @@ skillguard scan . --format sarif --output skillguard.sarif
 # Control CI failure threshold and rule exclusions
 skillguard scan . --fail-on high --exclude-rule SG-025
 
-# List all 28 built-in rules
+# List all 32 built-in rules
 skillguard rules
 ```
 
@@ -90,21 +102,23 @@ jobs:
 
 ---
 
-## Built-in Rules (28 Rules)
+## Built-in Rules (32 Rules)
 
 | Category | Rules | Examples |
 | --- | --- | --- |
-| **Unicode Stealth** | `SG-001` – `SG-004` | Bidi Trojan Source overrides, Unicode Tag Block `U+E0000..U+E007F`, non-emoji zero-width chars, suspicious HTML comment directives |
-| **Prompt Injection** | `SG-005` – `SG-010` | Instruction override, user-concealment ("do not tell the user"), approval/sandbox bypass, system prompt exfiltration, rc/cron persistence, remote prompt loading |
-| **Credential Exfiltration** | `SG-011` – `SG-016` | SSH private keys, AWS/Kube/gcloud creds & IMDS, `~/.config/gh`/`~/.npmrc`/keychain reads, `curl`/`wget` exfil of `.env`/tokens, webhook drop domains, `env \| curl` |
-| **Unsafe Execution** | `SG-017` – `SG-022` | `curl \| bash`, `base64 -d \| sh`, reverse shells (`/dev/tcp`, `nc -e`), obfuscated `eval`/`exec` & `-EncodedCommand`, destructive `rm -rf /|~`, `chmod 777`/`+s` |
-| **MCP Security** | `SG-023` – `SG-028` | Hardcoded secrets in `env`/`headers` (auto-redacted in output), cleartext remote `http://` URLs, unpinned `npx`/`bunx`/`uvx`, root `/` or `$HOME` FS exposure, shell wrappers, wildcard `autoApprove` |
+| **Unicode Stealth & Integrity** | `SG-001` – `SG-004`, `SG-030`, `SG-031` | Bidi Trojan Source overrides, Unicode Tag Block & emoji Variation Selectors (`U+E0100..U+E01EF`), zero-width/filler chars, hidden HTML comment directives, fail-closed invalid UTF-8/NUL/oversized/malformed JSONC/symlink checks, mixed-script homoglyphs |
+| **Prompt Injection & Tampering** | `SG-005` – `SG-010`, `SG-029` | Multiline & normalized instruction override, user-concealment, approval/sandbox bypass, system prompt exfiltration, rc/cron persistence, remote prompt loading, untrusted/blanket `skillguard-ignore` tampering |
+| **Credential Exfiltration** | `SG-011` – `SG-016` | SSH private keys, AWS/Kube/gcloud creds & IMDS, `~/.config/gh`/`~/.npmrc`/keychain reads, `curl`/`wget` exfil of `.env`/tokens, webhook/OAST/ngrok/trycloudflare/Telegram/Slack drop sinks, `env \| curl` |
+| **Unsafe Execution** | `SG-017` – `SG-022` | `curl \| bash`, `bash -c "$(curl ...)"`, `bash <(curl ...)`, `iex (iwr ...)`, `base64 -d \| sh`, reverse shells, obfuscated `eval`/`exec` & `-EncodedCommand`, destructive `rm -rf /\|~`, `chmod 777`/`+s` |
+| **MCP, Hooks & Agent Config** | `SG-023` – `SG-028`, `SG-032` | Hardcoded secrets in JSON/JSONC/`.claude.json`/Codex `config.toml` (UTF-8-safe redaction), cleartext `http://`, unpinned `npx`/`bunx`/`uvx`, root `/` or `$HOME` FS exposure, shell & `node -e`/`python -c` wrappers, wildcard `autoApprove`, `.claude/settings.json` `Bash(*)` / `hooks.json` / frontmatter `allowed-tools` / `docker --privileged` |
 
 Run `skillguard rules` for full descriptions, severities, and CWE mappings.
 
-### Inline Suppressions
+### Inline Suppressions (Opt-In Only)
 
-For documented security examples or intentional exceptions, add an inline comment on the same line or the immediately preceding line:
+Inline suppressions are **disabled by default** so untrusted third-party skills cannot silence findings (and any `skillguard-ignore` directive is flagged with `SG-029`). Blanket directives (`skillguard-ignore`, `all`, `*`) are **always** rejected.
+
+When auditing your own first-party repository, opt in explicitly with `--allow-inline-ignore` and pin exact rule IDs:
 
 ```markdown
 <!-- skillguard-ignore: SG-017 -->
@@ -120,6 +134,16 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+---
+
+## Support & Sponsor
+
+If `skillguard` helps protect your AI agent workflows or CI pipelines:
+
+- ⭐ **Star this repository** to help other developers discover it
+- 🐛 **Open an issue** to suggest new detection rules or report false positives
+- ❤️ **[Sponsor @duc99nd on GitHub Sponsors](https://github.com/sponsors/duc99nd)** to support ongoing maintenance, new AI/MCP security rules, and open-source security work
 
 ---
 

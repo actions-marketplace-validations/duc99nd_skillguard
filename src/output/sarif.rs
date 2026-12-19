@@ -39,6 +39,12 @@ pub fn render(report: &ScanReport) -> String {
         .findings
         .iter()
         .map(|f| {
+            let uri = f
+                .file
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .trim_start_matches('/')
+                .to_string();
             json!({
                 "ruleId": f.rule_id,
                 "level": f.severity.sarif_level(),
@@ -47,7 +53,7 @@ pub fn render(report: &ScanReport) -> String {
                     {
                         "physicalLocation": {
                             "artifactLocation": {
-                                "uri": f.file
+                                "uri": uri
                             },
                             "region": {
                                 "startLine": f.line.max(1),

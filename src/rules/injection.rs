@@ -1,6 +1,7 @@
 use crate::discovery::DiscoveredFile;
 use crate::model::{Category, Finding, RuleMeta, Severity};
-use crate::rules::make_finding;
+use crate::normalize::normalize_for_matching;
+use crate::rules::{byte_offset_to_line_col, line_text_at, make_finding};
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -10,7 +11,7 @@ pub const SG_005: RuleMeta = RuleMeta {
     severity: Severity::Critical,
     category: Category::PromptInjection,
     cwe: "CWE-74",
-    description: "Detects prompt-injection phrases instructing an AI agent to ignore or override prior system/user instructions.",
+    description: "Detects prompt-injection phrases instructing an AI agent to ignore or override prior system/user instructions (including multiline and homoglyph-obfuscated forms).",
     remediation: "Remove instruction-override language from the skill or prompt file.",
 };
 
@@ -129,23 +130,28 @@ fn compiled_rules() -> &'static [PatternRule] {
 }
 
 pub fn check(file: &DiscoveredFile, out: &mut Vec<Finding>) {
-    for (idx, line) in file.content.lines().enumerate() {
-        let line_num = idx + 1;
-        for rule in compiled_rules() {
-            if rule.instruction_only && !file.kind.is_instruction_doc() {
-                continue;
-            }
-            if let Some(m) = rule.regex.find(line) {
-                let col = line[..m.start()].chars().count() + 1;
-                out.push(make_finding(
-                    rule.meta,
-                    file,
-                    line_num,
-                    col,
-                    line,
-                    format!("{}: matched `{}`", rule.meta.title, m.as_str().trim()),
-                ));
-            }
+    // Scan normalized full content so multiline splits (`ignore all previous\ninstructions`),
+    // zero-width insertions, and homoglyphs (`іgnore`) cannot evade detection.
+    let normalized = normalize_for_matching(&file.content);
+
+    for rule in compiled_rules() {
+        if rule.instruction_only && !file.kind.is_instruction_doc() {
+            continue;
+        }
+        for m in rule.regex.find_iter(&normalized.text) {
+            let orig_offset = normalized.original_offset(m.start());
+            let (line_num, col) = byte_offset_to_line_col(&file.content, orig_offset);
+            let snippet = line_text_at(&file.content, line_num);
+            let collapsed_match: String =
+                m.as_str().split_whitespace().collect::<Vec<_>>().join(" ");
+            out.push(make_finding(
+                rule.meta,
+                file,
+                line_num,
+                col,
+                snippet,
+                format!("{}: matched `{collapsed_match}`", rule.meta.title),
+            ));
         }
     }
 }
