@@ -32,7 +32,7 @@ Developers install third-party Agent Skills and MCP server configs every day acr
 ### From GitHub (Rust 1.85+)
 
 ```bash
-cargo install --git https://github.com/duc99nd/skillguard --tag v0.1.1
+cargo install --git https://github.com/duc99nd/skillguard --tag v0.1.2
 ```
 
 ### From a local checkout
@@ -94,12 +94,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: duc99nd/skillguard@v0.1.1
+      - uses: duc99nd/skillguard@v0.1.2
         with:
           path: "."
           fail-on: "high"
           upload-sarif: "true"
 ```
+
+When the action is pinned to a release tag (`@v0.1.2`) or that tag's full commit SHA, it downloads the prebuilt binary for the runner (Linux x86_64/arm64, macOS, Windows x64) and verifies it against the release `SHA256SUMS` in a few seconds. A checksum mismatch fails the job. Any other ref (a branch, an untagged commit) or an unsupported runner falls back to building from source with `cargo`. Set `install-mode: source` to always build, or `install-mode: binary` to require the prebuilt binary.
 
 ---
 

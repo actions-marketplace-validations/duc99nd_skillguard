@@ -25,3 +25,54 @@ jobs:
         run: cargo test --all-targets --locked
       - name: Release build
         run: cargo build --release --locked
+
+  installer:
+    name: Release binary installer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install latest published release binary and run it
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
+          export SG_VERSION="${TAG#v}" SG_INSTALL_MODE=binary SG_ACTION_PATH="$GITHUB_WORKSPACE"
+          export SG_ACTION_REPO="$GITHUB_REPOSITORY" GITHUB_OUTPUT="$RUNNER_TEMP/install.out"
+          bash scripts/install-binary.sh
+          BIN="$(sed -n 's/^bin=//p' "$GITHUB_OUTPUT")"
+          "$BIN" --version
+          "$BIN" scan tests/fixtures/clean
+          if "$BIN" scan tests/fixtures/malicious > /dev/null; then
+            echo "expected findings on malicious fixtures" >&2
+            exit 1
+          fi
+
+  action:
+    name: Composite action (source fallback)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Scan clean fixtures
+        uses: ./
+        with:
+          path: tests/fixtures/clean
+      - name: Scan malicious fixtures (must fail)
+        id: bad
+        continue-on-error: true
+        uses: ./
+        with:
+          path: tests/fixtures/malicious
+      - name: Assert malicious scan failed with exit code 1
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.bad.outcome }}
+          EXIT_CODE: ${{ steps.bad.outputs.exit-code }}
+        run: |
+          echo "outcome=$OUTCOME exit-code=$EXIT_CODE"
+          [ "$OUTCOME" = "failure" ] && [ "$EXIT_CODE" = "1" ]

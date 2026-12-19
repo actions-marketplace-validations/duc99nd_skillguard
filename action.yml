@@ -34,16 +34,44 @@ inputs:
     description: "Upload SARIF 2.1.0 results to GitHub Code Scanning"
     required: false
     default: "false"
+  install-mode:
+    description: "How to get the skillguard binary: `auto` (checksum-verified release binary when the action is pinned to a release tag or its commit SHA, otherwise build from source), `binary` (require the release binary), or `source` (always build with cargo)"
+    required: false
+    default: "auto"
+
+outputs:
+  exit-code:
+    description: "skillguard exit code (0 = below threshold, 1 = threshold met, 2 = error)"
+    value: ${{ steps.scan.outputs.exit_code }}
 
 runs:
   using: "composite"
   steps:
-    - name: Setup Rust toolchain
+    - name: Install skillguard release binary
+      id: install
+      shell: bash
+      env:
+        SG_ACTION_PATH: ${{ github.action_path }}
+        SG_ACTION_REF: ${{ github.action_ref }}
+        SG_ACTION_REPO: ${{ github.action_repository }}
+        SG_INSTALL_MODE: ${{ inputs.install-mode }}
+      run: bash "$SG_ACTION_PATH/scripts/install-binary.sh"
+
+    - name: Setup Rust toolchain (source build fallback)
+      if: steps.install.outputs.bin == ''
       uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-    - name: Build skillguard
+    - name: Build skillguard from source (fallback)
+      id: build
+      if: steps.install.outputs.bin == ''
       shell: bash
-      run: cargo build --release --locked --manifest-path "${{ github.action_path }}/Cargo.toml"
+      env:
+        SG_ACTION_PATH: ${{ github.action_path }}
+      run: |
+        cargo build --release --locked --manifest-path "$SG_ACTION_PATH/Cargo.toml"
+        BIN="$SG_ACTION_PATH/target/release/skillguard"
+        if [ "${RUNNER_OS:-}" = "Windows" ]; then BIN="${BIN}.exe"; fi
+        echo "bin=$BIN" >> "$GITHUB_OUTPUT"
 
     - name: Run skillguard scan
       id: scan
@@ -56,8 +84,9 @@ runs:
         SG_EXCLUDE_PATHS: ${{ inputs.exclude-paths }}
         SG_ALLOW_INLINE: ${{ inputs.allow-inline-ignore }}
         SG_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
+        SG_BIN: ${{ steps.install.outputs.bin || steps.build.outputs.bin }}
       run: |
-        BIN="${{ github.action_path }}/target/release/skillguard"
+        BIN="$SG_BIN"
         ARGS=(scan "$SG_PATH" --base-dir "$GITHUB_WORKSPACE" --fail-on "$SG_FAIL_ON" --min-severity "$SG_MIN_SEV")
         if [ -n "$SG_EXCLUDE_RULES" ]; then
           ARGS+=(--exclude-rule "$SG_EXCLUDE_RULES")
@@ -88,4 +117,6 @@ runs:
     - name: Enforce failure threshold
       if: inputs.upload-sarif == 'true' && steps.scan.outputs.exit_code != '0'
       shell: bash
-      run: exit "${{ steps.scan.outputs.exit_code }}"
+      env:
+        SG_EXIT: ${{ steps.scan.outputs.exit_code }}
+      run: exit "$SG_EXIT"

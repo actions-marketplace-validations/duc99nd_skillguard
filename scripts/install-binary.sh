@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# Installs the prebuilt skillguard release binary for the GitHub Action.
+#
+# Prints the binary path to $GITHUB_OUTPUT as `bin=<path>` on success. Leaves `bin` unset
+# (exit 0) when no matching prebuilt binary is available so the action can build from source.
+# A checksum mismatch always fails hard: it never falls back silently.
+#
+# Environment:
+#   SG_ACTION_PATH   action checkout (github.action_path)                    [required]
+#   SG_ACTION_REF    ref the action was used at (github.action_ref)          [optional]
+#   SG_ACTION_REPO   owner/repo of the action (github.action_repository)     [default: duc99nd/skillguard]
+#   SG_INSTALL_MODE  auto | binary | source                                  [default: auto]
+#   SG_VERSION       override version (testing only; defaults to Cargo.toml)  [optional]
+set -euo pipefail
+
+log() { echo "skillguard-install: $*" >&2; }
+
+mode="${SG_INSTALL_MODE:-auto}"
+repo="${SG_ACTION_REPO:-duc99nd/skillguard}"
+ref="${SG_ACTION_REF:-}"
+out="${GITHUB_OUTPUT:-/dev/null}"
+
+case "$mode" in
+  auto | binary) ;;
+  source)
+    log "install-mode=source: building from source"
+    exit 0
+    ;;
+  *)
+    log "invalid install-mode '$mode' (expected auto, binary or source)"
+    exit 1
+    ;;
+esac
+
+# Falls back to a source build in auto mode; fails in binary mode.
+unavailable() {
+  if [ "$mode" = "binary" ]; then
+    log "prebuilt binary required but unavailable: $*"
+    exit 1
+  fi
+  log "$*; falling back to source build"
+  exit 0
+}
+
+if ! [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+  unavailable "unexpected action repository '$repo'"
+fi
+
+version="${SG_VERSION:-}"
+if [ -z "$version" ]; then
+  version="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' "${SG_ACTION_PATH:?SG_ACTION_PATH is required}/Cargo.toml" | head -n1)"
+fi
+if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+  unavailable "could not determine a release version (got '$version')"
+fi
+tag="v${version}"
+
+# The binary must correspond to the action code being run: only use it when the action
+# is referenced by the release tag itself or by the exact commit that tag points to.
+if [ "$mode" = "auto" ]; then
+  if [ "$ref" = "$tag" ]; then
+    :
+  elif [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+    tagged_sha="$(git ls-remote "https://github.com/${repo}.git" "refs/tags/${tag}^{}" 2>/dev/null | cut -f1 || true)"
+    if [ -z "$tagged_sha" ]; then
+      tagged_sha="$(git ls-remote "https://github.com/${repo}.git" "refs/tags/${tag}" 2>/dev/null | cut -f1 || true)"
+    fi
+    if [ "$ref" != "$tagged_sha" ]; then
+      unavailable "action ref ${ref} is not the commit of release ${tag}"
+    fi
+  else
+    unavailable "action ref '${ref:-<local>}' is not release tag ${tag}"
+  fi
+fi
+
+os="${RUNNER_OS:-$(uname -s)}"
+arch="${RUNNER_ARCH:-$(uname -m)}"
+case "${os}/${arch}" in
+  Linux/X64 | Linux/x86_64) target="x86_64-unknown-linux-gnu" ;;
+  Linux/ARM64 | Linux/aarch64) target="aarch64-unknown-linux-gnu" ;;
+  macOS/ARM64 | Darwin/arm64) target="aarch64-apple-darwin" ;;
+  macOS/X64 | Darwin/x86_64) target="x86_64-apple-darwin" ;;
+  Windows/X64) target="x86_64-pc-windows-msvc" ;;
+  *) unavailable "no prebuilt binary for ${os}/${arch}" ;;
+esac
+
+if [ "$target" = "x86_64-pc-windows-msvc" ]; then
+  archive="zip"
+  exe="skillguard.exe"
+else
+  archive="tar.gz"
+  exe="skillguard"
+fi
+name="skillguard-${tag}-${target}"
+asset="${name}.${archive}"
+base_url="https://github.com/${repo}/releases/download/${tag}"
+
+command -v curl >/dev/null 2>&1 || unavailable "curl not found"
+
+tmp_root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+if command -v cygpath >/dev/null 2>&1; then
+  tmp_root="$(cygpath -u "$tmp_root")" # Windows runners: D:\a\_temp -> /d/a/_temp
+fi
+work="$(mktemp -d "${tmp_root}/skillguard-bin.XXXXXX")"
+fetch() {
+  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -o "$2" "$1"
+}
+fetch "${base_url}/SHA256SUMS" "${work}/SHA256SUMS" || unavailable "SHA256SUMS not published for ${tag}"
+fetch "${base_url}/${asset}" "${work}/${asset}" || unavailable "${asset} not published for ${tag}"
+
+expected="$(awk -v f="$asset" '$2 == f || $2 == "*" f { print $1; exit }' "${work}/SHA256SUMS")"
+if [ -z "$expected" ]; then
+  unavailable "${asset} missing from SHA256SUMS"
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+  actual="$(sha256sum "${work}/${asset}" | awk '{print $1}')"
+else
+  actual="$(shasum -a 256 "${work}/${asset}" | awk '{print $1}')"
+fi
+if [ "$actual" != "$expected" ]; then
+  log "CHECKSUM MISMATCH for ${asset}: expected ${expected}, got ${actual}"
+  exit 1
+fi
+log "verified ${asset} (sha256 ${actual})"
+
+if [ "$archive" = "zip" ]; then
+  if command -v 7z >/dev/null 2>&1; then
+    7z x -y -o"${work}" "${work}/${asset}" >/dev/null
+  else
+    unzip -q -o "${work}/${asset}" -d "${work}"
+  fi
+else
+  tar -xzf "${work}/${asset}" -C "${work}"
+fi
+
+bin="${work}/${name}/${exe}"
+[ -f "$bin" ] || { log "archive did not contain ${name}/${exe}"; exit 1; }
+chmod +x "$bin" 2>/dev/null || true
+"$bin" --version >&2
+echo "bin=${bin}" >> "$out"
