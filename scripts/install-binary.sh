@@ -11,11 +11,40 @@
 #   SG_ACTION_REPO   owner/repo of the action (github.action_repository)     [default: duc99nd/skillguard]
 #   SG_INSTALL_MODE  auto | binary | source                                  [default: auto]
 #   SG_VERSION       override version (testing only; defaults to Cargo.toml)  [optional]
+#   SG_VERIFY_ATTESTATION  auto | required | off                           [default: auto]
+#                    auto: verify the GitHub build provenance attestation with `gh` when
+#                    gh and a token are available; required: fail if it cannot be verified.
+#   GH_TOKEN         token for `gh attestation verify`                       [optional]
 set -euo pipefail
+
+# First release whose binaries carry a build provenance attestation.
+ATTESTED_SINCE="0.1.3"
 
 log() { echo "skillguard-install: $*" >&2; }
 
+# version_ge A B: true when version A >= B (numeric major.minor.patch; pre-release suffix ignored).
+version_ge() {
+  local a b i x y
+  IFS=. read -r -a a <<<"${1%%[-+]*}"
+  IFS=. read -r -a b <<<"${2%%[-+]*}"
+  for i in 0 1 2; do
+    x="${a[$i]:-0}"
+    y="${b[$i]:-0}"
+    if ((10#$x > 10#$y)); then return 0; fi
+    if ((10#$x < 10#$y)); then return 1; fi
+  done
+  return 0
+}
+
 mode="${SG_INSTALL_MODE:-auto}"
+attest_mode="${SG_VERIFY_ATTESTATION:-auto}"
+case "$attest_mode" in
+  auto | required | off) ;;
+  *)
+    log "invalid verify-attestation '$attest_mode' (expected auto, required or off)"
+    exit 1
+    ;;
+esac
 repo="${SG_ACTION_REPO:-duc99nd/skillguard}"
 ref="${SG_ACTION_REF:-}"
 out="${GITHUB_OUTPUT:-/dev/null}"
@@ -122,6 +151,30 @@ if [ "$actual" != "$expected" ]; then
   exit 1
 fi
 log "verified ${asset} (sha256 ${actual})"
+
+# Build provenance: proves the archive was built by this repository's release workflow
+# from the release tag on a GitHub-hosted runner (not just that it matches SHA256SUMS,
+# which lives in the same release).
+if ! version_ge "$version" "$ATTESTED_SINCE"; then
+  log "${tag} predates build attestations (since v${ATTESTED_SINCE}); verified by SHA256SUMS only"
+elif [ "$attest_mode" = "off" ]; then
+  log "attestation verification disabled (verify-attestation=off)"
+elif command -v gh >/dev/null 2>&1 && [ -n "${GH_TOKEN:-${GITHUB_TOKEN:-}}" ]; then
+  if ! gh attestation verify "${work}/${asset}" \
+    --repo "$repo" \
+    --signer-workflow "${repo}/.github/workflows/release.yml" \
+    --source-ref "refs/tags/${tag}" \
+    --deny-self-hosted-runners >&2; then
+    log "ATTESTATION VERIFICATION FAILED for ${asset}"
+    exit 1
+  fi
+  log "verified build provenance attestation for ${asset}"
+elif [ "$attest_mode" = "required" ]; then
+  log "attestation required but gh CLI or GH_TOKEN is unavailable"
+  exit 1
+else
+  log "WARNING: gh CLI or GH_TOKEN unavailable; attestation not verified (SHA256SUMS only)"
+fi
 
 if [ "$archive" = "zip" ]; then
   if command -v 7z >/dev/null 2>&1; then

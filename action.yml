@@ -38,6 +38,10 @@ inputs:
     description: "How to get the skillguard binary: `auto` (checksum-verified release binary when the action is pinned to a release tag or its commit SHA, otherwise build from source), `binary` (require the release binary), or `source` (always build with cargo)"
     required: false
     default: "auto"
+  verify-attestation:
+    description: "Verify the GitHub build provenance attestation of the downloaded binary with `gh attestation verify`: `auto` (verify when gh is available, otherwise rely on SHA256SUMS), `required`, or `off`. Releases before v0.1.3 have no attestation and use SHA256SUMS only."
+    required: false
+    default: "auto"
 
 outputs:
   exit-code:
@@ -55,6 +59,8 @@ runs:
         SG_ACTION_REF: ${{ github.action_ref }}
         SG_ACTION_REPO: ${{ github.action_repository }}
         SG_INSTALL_MODE: ${{ inputs.install-mode }}
+        SG_VERIFY_ATTESTATION: ${{ inputs.verify-attestation }}
+        GH_TOKEN: ${{ github.token }}
       run: bash "$SG_ACTION_PATH/scripts/install-binary.sh"
 
     - name: Setup Rust toolchain (source build fallback)

@@ -42,7 +42,8 @@ jobs:
         run: |
           set -euo pipefail
           TAG="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
-          export SG_VERSION="${TAG#v}" SG_INSTALL_MODE=binary SG_ACTION_PATH="$GITHUB_WORKSPACE"
+          export SG_VERSION="${TAG#v}" SG_INSTALL_MODE=binary SG_VERIFY_ATTESTATION=required
+          export SG_ACTION_PATH="$GITHUB_WORKSPACE"
           export SG_ACTION_REPO="$GITHUB_REPOSITORY" GITHUB_OUTPUT="$RUNNER_TEMP/install.out"
           bash scripts/install-binary.sh
           BIN="$(sed -n 's/^bin=//p' "$GITHUB_OUTPUT")"
