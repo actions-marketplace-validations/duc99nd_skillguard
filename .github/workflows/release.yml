@@ -1,7 +1,8 @@
 name: Release binaries
 
-# Releasing: push an annotated tag `vX.Y.Z` whose message holds the release notes.
-#   git tag -a v0.1.4 -F notes.md && git push origin v0.1.4
+# Releasing: push an annotated tag `vX.Y.Z` whose message holds the release notes
+# (tag with `--cleanup=verbatim` so markdown headings are kept).
+#   git tag -a v0.1.4 --cleanup=verbatim -F notes.md && git push origin v0.1.4
 # This workflow creates a draft release, builds, attests and uploads every asset plus
 # SHA256SUMS, and only then publishes it. Immutable releases are enabled on the repository,
 # so assets cannot be added or swapped once the release is published. A stable release
@@ -37,10 +38,21 @@ jobs:
             fi
             echo "reusing existing draft release $TAG"
           else
-            PRE=()
-            case "$TAG" in *-*) PRE=(--prerelease) ;; esac
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
-              --title "skillguard $TAG" --notes-from-tag "${PRE[@]}"
+            ARGS=(--draft --verify-tag --title "skillguard $TAG")
+            case "$TAG" in *-*) ARGS+=(--prerelease) ;; esac
+            # Release notes: the annotated tag message without a subject line that only
+            # repeats the tag name, and without any signature block.
+            read -r TYPE OBJ < <(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '"\(.object.type) \(.object.sha)"')
+            if [ "$TYPE" = "tag" ]; then
+              gh api "repos/$GITHUB_REPOSITORY/git/tags/$OBJ" --jq .message \
+                | sed '/^-----BEGIN [A-Z ]*SIGNATURE-----/,$d' \
+                | awk -v t="$TAG" 'NR == 1 && $0 == t { skip = 1; next } skip && /^$/ { skip = 0; next } { skip = 0; print }' \
+                > notes.md
+              ARGS+=(--notes-file notes.md)
+            else
+              ARGS+=(--generate-notes)
+            fi
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${ARGS[@]}"
           fi
 
   build:
