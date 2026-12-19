@@ -84,19 +84,34 @@ if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
 fi
 tag="v${version}"
 
+# Commit a tag points to (annotated tags are dereferenced); empty when the tag is missing.
+tag_commit() {
+  local sha
+  sha="$(git ls-remote "https://github.com/${repo}.git" "refs/tags/${1}^{}" 2>/dev/null | cut -f1 || true)"
+  if [ -z "$sha" ]; then
+    sha="$(git ls-remote "https://github.com/${repo}.git" "refs/tags/${1}" 2>/dev/null | cut -f1 || true)"
+  fi
+  printf '%s' "$sha"
+}
+
 # The binary must correspond to the action code being run: only use it when the action
-# is referenced by the release tag itself or by the exact commit that tag points to.
+# is referenced by the release tag itself, by the exact commit that tag points to, or by a
+# floating tag (v0, v0.1) that currently points to that same commit.
 if [ "$mode" = "auto" ]; then
   if [ "$ref" = "$tag" ]; then
     :
   elif [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
-    tagged_sha="$(git ls-remote "https://github.com/${repo}.git" "refs/tags/${tag}^{}" 2>/dev/null | cut -f1 || true)"
-    if [ -z "$tagged_sha" ]; then
-      tagged_sha="$(git ls-remote "https://github.com/${repo}.git" "refs/tags/${tag}" 2>/dev/null | cut -f1 || true)"
-    fi
+    tagged_sha="$(tag_commit "$tag")"
     if [ "$ref" != "$tagged_sha" ]; then
       unavailable "action ref ${ref} is not the commit of release ${tag}"
     fi
+  elif [[ "$ref" =~ ^v[0-9]+(\.[0-9]+)?$ ]]; then
+    tagged_sha="$(tag_commit "$tag")"
+    floating_sha="$(tag_commit "$ref")"
+    if [ -z "$tagged_sha" ] || [ "$floating_sha" != "$tagged_sha" ]; then
+      unavailable "floating tag ${ref} does not point to the commit of release ${tag}"
+    fi
+    log "floating tag ${ref} points to release ${tag} (${tagged_sha})"
   else
     unavailable "action ref '${ref:-<local>}' is not release tag ${tag}"
   fi
