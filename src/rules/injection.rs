@@ -1,7 +1,6 @@
 use crate::discovery::DiscoveredFile;
 use crate::model::{Category, Finding, RuleMeta, Severity};
-use crate::normalize::normalize_for_matching;
-use crate::rules::{byte_offset_to_line_col, line_text_at, make_finding};
+use crate::rules::{MAX_FINDINGS_PER_RULE_PER_FILE, ScanContext, make_finding};
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -129,19 +128,19 @@ fn compiled_rules() -> &'static [PatternRule] {
     })
 }
 
-pub fn check(file: &DiscoveredFile, out: &mut Vec<Finding>) {
-    // Scan normalized full content so multiline splits (`ignore all previous\ninstructions`),
-    // zero-width insertions, and homoglyphs (`іgnore`) cannot evade detection.
-    let normalized = normalize_for_matching(&file.content);
-
+pub(crate) fn check(file: &DiscoveredFile, ctx: &ScanContext, out: &mut Vec<Finding>) {
     for rule in compiled_rules() {
         if rule.instruction_only && !file.kind.is_instruction_doc() {
             continue;
         }
-        for m in rule.regex.find_iter(&normalized.text) {
-            let orig_offset = normalized.original_offset(m.start());
-            let (line_num, col) = byte_offset_to_line_col(&file.content, orig_offset);
-            let snippet = line_text_at(&file.content, line_num);
+        for m in rule
+            .regex
+            .find_iter(&ctx.normalized.text)
+            .take(MAX_FINDINGS_PER_RULE_PER_FILE)
+        {
+            let orig_offset = ctx.normalized.original_offset(m.start());
+            let (line_num, col) = ctx.line_index.line_col(&file.content, orig_offset);
+            let snippet = ctx.line_index.line_text(&file.content, line_num);
             let collapsed_match: String =
                 m.as_str().split_whitespace().collect::<Vec<_>>().join(" ");
             out.push(make_finding(

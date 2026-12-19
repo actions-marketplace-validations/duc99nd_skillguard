@@ -20,7 +20,8 @@ Developers install third-party Agent Skills and MCP server configs every day acr
 - **Credential & secret exfiltration** (SSH keys, AWS/Kube/gcloud credentials, `~/.config/gh/hosts.yml`, `.env` uploads to webhook/OAST/ngrok/Telegram/Slack sinks)
 - **Unsafe remote execution & container escape** (`curl | bash`, `bash -c "$(curl ...)"`, `bash <(curl ...)`, PowerShell `iex (iwr ...)`, `base64 -d | sh`, reverse shells, `docker run --privileged -v /:/host`)
 - **MCP, hooks & agent config risks** (JSONC `.vscode/mcp.json`, nested `~/.claude.json`, Codex `.codex/config.toml`, `.claude/settings.json` `permissions.allow: ["Bash(*)"]`, `hooks.json`, `SKILL.md` frontmatter `allowed-tools`, hardcoded API keys, cleartext `http://`, unpinned `npx -y`, `node -e`/`python -c` wrappers, root `/` FS exposure)
-- **Fail-closed scan integrity** (never silently skips invalid UTF-8, NUL-byte smuggling, >2 MiB padding evasion, malformed JSONC, or external symlinks; terminal-safe ANSI & Bidi output escaping)
+- **Whole skill-tree coverage** (any directory with a `SKILL.md` is scanned in full, including `build/`, `.cache/`, `node_modules/`, extensionless scripts, text disguised with image extensions, directory symlinks, and scripts referenced by `.claude/settings.json` / `hooks.json` hooks; compiled executables bundled in a skill are flagged)
+- **Fail-closed scan integrity** (never silently skips invalid UTF-8, NUL-byte smuggling, >2 MiB padding evasion, malformed JSONC/TOML, or symlinks; files over 2 MiB emit `SG-030` High and scan head + tail windows so oversized middle bytes cannot silently pass; terminal-safe ANSI & Bidi output escaping)
 
 `skillguard` scans all of these offline in milliseconds with **zero network calls** and **zero LLM tokens**.
 
@@ -31,7 +32,7 @@ Developers install third-party Agent Skills and MCP server configs every day acr
 ### From GitHub (Rust 1.85+)
 
 ```bash
-cargo install --git https://github.com/duc99nd/skillguard --tag v0.1.0
+cargo install --git https://github.com/duc99nd/skillguard --tag v0.1.1
 ```
 
 ### From a local checkout
@@ -93,7 +94,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: duc99nd/skillguard@v0.1.0
+      - uses: duc99nd/skillguard@v0.1.1
         with:
           path: "."
           fail-on: "high"

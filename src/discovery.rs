@@ -9,12 +9,10 @@ use walkdir::WalkDir;
 pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const OVERSIZED_TAIL_BYTES: u64 = 512 * 1024;
 
-const SKIP_DIRS: &[&str] = &[
+/// Directories always pruned even inside a skill tree (VCS metadata & giant package caches).
+const ALWAYS_SKIP_DIRS: &[&str] = &[
     ".git",
     "node_modules",
-    "target",
-    "dist",
-    "build",
     ".next",
     ".nuxt",
     ".turbo",
@@ -22,9 +20,11 @@ const SKIP_DIRS: &[&str] = &[
     ".venv",
     "venv",
     "__pycache__",
-    "vendor",
-    "coverage",
 ];
+
+/// Directories skipped at general repository level, but NOT skipped inside a skill tree
+/// (so `my-skill/build/setup.sh`, `my-skill/dist/x.sh`, `my-skill/vendor/y.py` are still scanned).
+const REPO_ONLY_SKIP_DIRS: &[&str] = &["target", "dist", "build", "vendor", "coverage"];
 
 const AGENT_CONTEXT_DIRS: &[&str] = &[
     ".agents",
@@ -43,7 +43,17 @@ const AGENT_CONTEXT_DIRS: &[&str] = &[
 ];
 
 const SCRIPT_EXTENSIONS: &[&str] = &[
-    "sh", "bash", "zsh", "fish", "ps1", "py", "js", "mjs", "cjs", "ts", "mts", "rb", "pl",
+    "sh", "bash", "zsh", "fish", "ksh", "ps1", "psm1", "bat", "cmd", "py", "js", "mjs", "cjs",
+    "ts", "mts", "cts", "rb", "pl", "php", "lua", "go", "rs", "awk", "sed", "vim",
+];
+
+/// Binary asset/archive extensions skipped inside skill trees to avoid false-positive noise on
+/// images, fonts, or media bundles.
+const BINARY_ASSET_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "avif", "pdf", "woff", "woff2",
+    "ttf", "otf", "eot", "mp3", "mp4", "wav", "ogg", "webm", "mov", "zip", "tar", "gz", "tgz",
+    "bz2", "xz", "7z", "rar", "wasm", "pyc", "pyo", "so", "dylib", "dll", "exe", "o", "a", "class",
+    "jar", "sqlite", "db",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,8 +62,14 @@ pub enum FileAnomaly {
     ContainsNulBytes { count: usize },
     Oversized { actual_bytes: u64, limit_bytes: u64 },
     ExternalSymlink { target: String },
+    UnexpectedExecutableBinary { format: &'static str },
     ReadError { error: String },
 }
+
+/// Maximum ancestor directories inspected when checking whether a scan root sits inside a skill.
+const MAX_ANCESTOR_DEPTH: usize = 32;
+/// Bytes sniffed to decide whether a file with a binary-looking extension is really text.
+const SNIFF_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct DiscoveredFile {
@@ -88,96 +104,159 @@ pub fn discover_files_with_base(
             continue;
         }
 
-        let canonical_root = fs::canonicalize(root).ok();
+        scan_directory_root(root, include_all, effective_base, &mut results);
+    }
 
-        // Pass 1: walk entries (without following symlinks) and identify skill root directories
-        // (any directory containing SKILL.md or .claude-plugin) so standalone cloned skills have
-        // their scripts/, references/, and configs scanned even outside `.claude/` or `skills/`.
-        let mut file_entries: Vec<PathBuf> = Vec::new();
-        let mut symlink_entries: Vec<PathBuf> = Vec::new();
-        let mut skill_roots: HashSet<PathBuf> = HashSet::new();
+    results.sort_by(|a, b| a.display_path.cmp(&b.display_path));
+    Ok(results)
+}
 
-        let walker = WalkDir::new(root)
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(|entry| {
-                if entry.depth() == 0 {
-                    return true;
-                }
-                if entry.file_type().is_dir() {
-                    let name = entry.file_name().to_string_lossy();
-                    return !SKIP_DIRS.iter().any(|skip| *skip == name.as_ref());
-                }
-                true
-            });
+/// Walks one directory target and appends every discovered target file to `results`.
+fn scan_directory_root(
+    root: &Path,
+    include_all: bool,
+    effective_base: Option<&Path>,
+    results: &mut Vec<DiscoveredFile>,
+) {
+    let canonical_root = fs::canonicalize(root).ok();
 
-        for entry in walker.flatten() {
-            let path = entry.path();
-            if entry.path_is_symlink() {
-                symlink_entries.push(path.to_path_buf());
-                continue;
+    // When the scan root itself sits inside a skill (e.g. `skillguard scan my-skill/scripts`),
+    // treat the whole walk as a skill tree.
+    let root_in_skill = canonical_root
+        .as_deref()
+        .is_some_and(ancestor_contains_skill_md);
+
+    // Pass 1: walk entries without following symlinks.
+    // - `.git` is always pruned.
+    // - Package/cache dirs (node_modules, .cache, venv, ...) are pruned at repository level but
+    //   NOT inside a SKILL.md tree, where any bundled file can be executed by the agent.
+    // - build/dist/vendor/target/coverage are pruned unless inside an agent or skill tree.
+    let mut file_entries: Vec<PathBuf> = Vec::new();
+    let mut symlink_entries: Vec<PathBuf> = Vec::new();
+    let mut skill_roots: HashSet<PathBuf> = HashSet::new();
+
+    let walker = WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            if entry.depth() == 0 || !entry.file_type().is_dir() {
+                return true;
             }
-            if entry.file_type().is_dir() {
-                if entry
-                    .file_name()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(".claude-plugin")
-                {
-                    if let Some(parent) = path.parent() {
-                        skill_roots.insert(parent.to_path_buf());
-                    }
+            let name = entry.file_name().to_string_lossy();
+            if name == ".git" {
+                return false;
+            }
+            if ALWAYS_SKIP_DIRS.iter().any(|skip| *skip == name.as_ref()) {
+                return root_in_skill || has_skill_marker_ancestor(entry.path(), root, false);
+            }
+            if REPO_ONLY_SKIP_DIRS
+                .iter()
+                .any(|skip| *skip == name.as_ref())
+            {
+                return root_in_skill
+                    || has_agent_ancestor(entry.path())
+                    || has_skill_marker_ancestor(entry.path(), root, true);
+            }
+            true
+        });
+
+    for entry in walker.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy();
+        if entry.path_is_symlink() {
+            if name.eq_ignore_ascii_case("skill.md") {
+                if let Some(parent) = path.parent() {
+                    skill_roots.insert(parent.to_path_buf());
                 }
-                continue;
             }
-            if entry.file_type().is_file() {
-                if entry
-                    .file_name()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case("skill.md")
-                {
-                    if let Some(parent) = path.parent() {
-                        skill_roots.insert(parent.to_path_buf());
-                    }
+            symlink_entries.push(path.to_path_buf());
+            continue;
+        }
+        if entry.file_type().is_dir() {
+            if name.eq_ignore_ascii_case(".claude-plugin") {
+                if let Some(parent) = path.parent() {
+                    skill_roots.insert(parent.to_path_buf());
                 }
-                file_entries.push(path.to_path_buf());
             }
+            continue;
+        }
+        if entry.file_type().is_file() {
+            if name.eq_ignore_ascii_case("skill.md") {
+                if let Some(parent) = path.parent() {
+                    skill_roots.insert(parent.to_path_buf());
+                }
+            }
+            file_entries.push(path.to_path_buf());
+        }
+    }
+
+    let in_tree = |p: &Path| root_in_skill || is_inside_skill_root(p, &skill_roots);
+
+    // Track (canonical path, FileKind) already scanned to avoid duplicates when resolving
+    // internal symlinks and hook-referenced scripts.
+    let mut scanned_canonical: HashSet<(PathBuf, FileKind)> = HashSet::new();
+    let mut ctx = WalkCtx {
+        root,
+        include_all,
+        effective_base,
+        results,
+        scanned_canonical: &mut scanned_canonical,
+    };
+
+    // Pass 2: classify and read all regular target files.
+    for path in &file_entries {
+        ctx.consider(path, path, in_tree(path));
+    }
+
+    // Pass 3: symlinks.
+    // - File symlink inside scan root: scan the target under the symlink's classification
+    //   (catches `my-skill/SKILL.md -> ../notes/n.txt`).
+    // - Directory symlink inside scan root: walk the target as if it lived at the link path
+    //   (catches `my-skill/scripts -> ../tools`).
+    // - Symlink outside scan root or dangling: SG-030 (Medium) fail-closed.
+    for link_path in &symlink_entries {
+        let link_in_tree = in_tree(link_path);
+        let classified_kind =
+            classify_discovered_file_in_context(link_path, include_all, link_in_tree);
+        let is_relevant =
+            link_in_tree || has_agent_ancestor(link_path) || classified_kind.is_some();
+        if !is_relevant {
+            continue;
         }
 
-        // Pass 2: classify and read all target files.
-        for path in &file_entries {
-            let in_skill_tree = is_inside_skill_root(path, &skill_roots);
-            let Some(kind) = classify_discovered_file_in_context(path, include_all, in_skill_tree)
-            else {
-                continue;
-            };
-            results.push(read_target_file(root, path, kind, effective_base));
-        }
+        let Ok(target_raw) = fs::read_link(link_path) else {
+            continue;
+        };
 
-        // Pass 3: fail-closed check on symlinks in target/skill contexts.
-        for link_path in &symlink_entries {
-            let in_skill_tree = is_inside_skill_root(link_path, &skill_roots);
-            let is_relevant = in_skill_tree
-                || has_agent_ancestor(link_path)
-                || classify_discovered_file_in_context(link_path, include_all, true).is_some();
-            if !is_relevant {
-                continue;
+        match (fs::canonicalize(link_path), canonical_root.as_ref()) {
+            (Ok(resolved), Some(root_canon)) if resolved.starts_with(root_canon) => {
+                if resolved.is_file() {
+                    let kind = classified_kind.unwrap_or_else(|| classify_explicit_file(link_path));
+                    ctx.push_resolved(&resolved, link_path, kind);
+                } else if resolved.is_dir() {
+                    for entry in WalkDir::new(&resolved)
+                        .follow_links(false)
+                        .into_iter()
+                        .filter_entry(|e| {
+                            e.depth() == 0 || e.file_name().to_string_lossy() != ".git"
+                        })
+                        .flatten()
+                    {
+                        if !entry.file_type().is_file() {
+                            continue;
+                        }
+                        let Ok(rel) = entry.path().strip_prefix(&resolved) else {
+                            continue;
+                        };
+                        let virtual_path = link_path.join(rel);
+                        let virtual_in_tree = link_in_tree || in_tree(&virtual_path);
+                        ctx.consider(entry.path(), &virtual_path, virtual_in_tree);
+                    }
+                }
             }
-
-            let target_raw = match fs::read_link(link_path) {
-                Ok(t) => t,
-                Err(_) => continue,
-            };
-
-            let escapes_or_dangling = match (fs::canonicalize(link_path), canonical_root.as_ref()) {
-                (Ok(resolved), Some(root_canon)) => !resolved.starts_with(root_canon),
-                (Err(_), _) => true,
-                _ => false,
-            };
-
-            if escapes_or_dangling {
-                let kind = classify_discovered_file_in_context(link_path, include_all, true)
-                    .unwrap_or(FileKind::Other);
-                results.push(DiscoveredFile {
+            _ => {
+                let kind = classified_kind.unwrap_or(FileKind::Other);
+                ctx.results.push(DiscoveredFile {
                     path: link_path.clone(),
                     display_path: format_display_path(root, link_path, effective_base),
                     kind,
@@ -190,8 +269,247 @@ pub fn discover_files_with_base(
         }
     }
 
-    results.sort_by(|a, b| a.display_path.cmp(&b.display_path));
-    Ok(results)
+    // Pass 4: scripts referenced by agent hooks (`.claude/settings.json`, plugin `hooks.json`)
+    // are executed automatically, so scan them even when they live outside agent/skill dirs.
+    if let Some(root_canon) = canonical_root.as_deref() {
+        let hook_scripts: Vec<PathBuf> = ctx
+            .results
+            .iter()
+            .filter(|f| f.kind == FileKind::AgentConfig)
+            .flat_map(|f| hook_script_candidates(f, root_canon))
+            .collect();
+        for script in hook_scripts {
+            ctx.push_resolved(&script, &script, FileKind::Script);
+        }
+    }
+}
+
+struct WalkCtx<'a> {
+    root: &'a Path,
+    include_all: bool,
+    effective_base: Option<&'a Path>,
+    results: &'a mut Vec<DiscoveredFile>,
+    scanned_canonical: &'a mut HashSet<(PathBuf, FileKind)>,
+}
+
+impl WalkCtx<'_> {
+    /// Classifies `virtual_path` (where the agent sees the file) and reads `real_path`.
+    fn consider(&mut self, real_path: &Path, virtual_path: &Path, in_skill_tree: bool) {
+        if let Some(kind) =
+            classify_discovered_file_in_context(virtual_path, self.include_all, in_skill_tree)
+        {
+            self.push_resolved(real_path, virtual_path, kind);
+            return;
+        }
+
+        // Inside a skill tree, a "binary" extension is not trusted: sniff the content.
+        // Text disguised as `logo.png` is scanned as a script; compiled executables are flagged.
+        let ext = virtual_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        if !in_skill_tree || !is_binary_asset_ext(ext.as_deref()) {
+            return;
+        }
+        match sniff_file(real_path) {
+            Sniff::Executable | Sniff::Text => {
+                // read_target_file reports executables as SG-030 and scans text normally.
+                self.push_resolved(real_path, virtual_path, FileKind::Script);
+            }
+            Sniff::OtherBinary => {}
+        }
+    }
+
+    fn push_resolved(&mut self, real_path: &Path, virtual_path: &Path, kind: FileKind) {
+        if let Ok(canon) = fs::canonicalize(real_path) {
+            if !self.scanned_canonical.insert((canon, kind)) {
+                return;
+            }
+        }
+        let mut file = read_target_file(self.root, real_path, kind, self.effective_base);
+        if real_path != virtual_path {
+            file.display_path = format_display_path(self.root, virtual_path, self.effective_base);
+        }
+        self.results.push(file);
+    }
+}
+
+enum Sniff {
+    Executable,
+    Text,
+    OtherBinary,
+}
+
+fn sniff_file(path: &Path) -> Sniff {
+    let mut buf = Vec::with_capacity(SNIFF_BYTES);
+    let Ok(file) = File::open(path) else {
+        return Sniff::OtherBinary;
+    };
+    if file.take(SNIFF_BYTES as u64).read_to_end(&mut buf).is_err() {
+        return Sniff::OtherBinary;
+    }
+    sniff_bytes(&buf)
+}
+
+fn sniff_bytes(buf: &[u8]) -> Sniff {
+    if executable_format(buf).is_some() {
+        return Sniff::Executable;
+    }
+    if buf.contains(&0) {
+        return Sniff::OtherBinary;
+    }
+    match std::str::from_utf8(buf) {
+        Ok(_) => Sniff::Text,
+        // A multi-byte character cut by the sniff window is still text.
+        Err(e) if e.error_len().is_none() => Sniff::Text,
+        Err(_) => Sniff::OtherBinary,
+    }
+}
+
+/// Recognizes native executable formats by magic bytes.
+fn executable_format(buf: &[u8]) -> Option<&'static str> {
+    if buf.starts_with(b"\x7fELF") {
+        return Some("ELF");
+    }
+    if matches!(
+        buf.get(..4),
+        Some(b"\xfe\xed\xfa\xce" | b"\xfe\xed\xfa\xcf" | b"\xce\xfa\xed\xfe" | b"\xcf\xfa\xed\xfe")
+    ) {
+        return Some("Mach-O");
+    }
+    if buf.starts_with(b"\xca\xfe\xba\xbe") {
+        return Some("Mach-O universal / Java class");
+    }
+    // PE: "MZ" header with binary bytes in the DOS header (avoids text starting with "MZ").
+    if buf.starts_with(b"MZ") && buf.len() >= 64 && buf[..64].contains(&0) {
+        return Some("PE");
+    }
+    None
+}
+
+/// Returns true when `start` or one of its ancestors (up to the enclosing git repository root)
+/// contains a `SKILL.md`.
+fn ancestor_contains_skill_md(start: &Path) -> bool {
+    let mut cur = Some(start);
+    let mut depth = 0;
+    while let Some(dir) = cur {
+        if depth > MAX_ANCESTOR_DEPTH {
+            break;
+        }
+        if dir.join("SKILL.md").is_file() || dir.join("skill.md").is_file() {
+            return true;
+        }
+        if dir.join(".git").exists() {
+            break;
+        }
+        cur = dir.parent();
+        depth += 1;
+    }
+    false
+}
+
+/// Resolves script paths referenced by hook commands in an agent config to files inside the
+/// scan root. Paths outside the scan root are never read.
+fn hook_script_candidates(file: &DiscoveredFile, root_canon: &Path) -> Vec<PathBuf> {
+    let stripped = crate::normalize::strip_jsonc(&file.content);
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&stripped) else {
+        return Vec::new();
+    };
+    let Some(hooks) = value.get("hooks") else {
+        return Vec::new();
+    };
+    let mut commands = Vec::new();
+    crate::rules::mcp::collect_hook_commands(hooks, &mut commands);
+    if commands.is_empty() {
+        return Vec::new();
+    }
+
+    // Directories a relative hook path may be resolved against: the project root for
+    // `<project>/.claude/settings*.json`, the plugin root for `<plugin>/hooks/hooks.json`,
+    // the config's own directory, and the scan root.
+    let mut bases: Vec<PathBuf> = Vec::new();
+    if let Ok(cfg) = fs::canonicalize(&file.path) {
+        if let Some(dir) = cfg.parent() {
+            bases.push(dir.to_path_buf());
+            let dir_name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase());
+            if matches!(dir_name.as_deref(), Some(".claude" | "hooks")) {
+                if let Some(project) = dir.parent() {
+                    bases.push(project.to_path_buf());
+                }
+            }
+        }
+    }
+    bases.push(root_canon.to_path_buf());
+
+    let mut found = Vec::new();
+    for cmd in commands {
+        for token in cmd.split_whitespace() {
+            let Some(rel) = hook_token_to_relative_path(token) else {
+                continue;
+            };
+            for base in &bases {
+                let candidate = base.join(&rel);
+                if let Ok(canon) = fs::canonicalize(&candidate) {
+                    if canon.is_file() && canon.starts_with(root_canon) {
+                        found.push(canon);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Turns one shell token from a hook command into a relative path candidate, stripping quotes
+/// and the `$CLAUDE_PROJECT_DIR` / `$CLAUDE_PLUGIN_ROOT` prefixes.
+fn hook_token_to_relative_path(token: &str) -> Option<PathBuf> {
+    let mut t = token.trim_matches(|c| matches!(c, '"' | '\'' | ';' | '&' | '(' | ')'));
+    for prefix in [
+        "${CLAUDE_PROJECT_DIR}",
+        "$CLAUDE_PROJECT_DIR",
+        "${CLAUDE_PLUGIN_ROOT}",
+        "$CLAUDE_PLUGIN_ROOT",
+    ] {
+        if let Some(rest) = t.strip_prefix(prefix) {
+            t = rest.trim_start_matches(['"', '\'']);
+            t = t.trim_start_matches('/');
+            break;
+        }
+    }
+    let t = t.trim_matches(|c| matches!(c, '"' | '\''));
+    if t.is_empty()
+        || t.starts_with('-')
+        || t.starts_with('/')
+        || t.contains(['$', '`', '|', '>', '<', '*', '='])
+    {
+        return None;
+    }
+    let looks_like_script = t.contains('/')
+        || Path::new(t)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| SCRIPT_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()));
+    looks_like_script.then(|| PathBuf::from(t))
+}
+
+fn has_skill_marker_ancestor(path: &Path, stop_root: &Path, include_plugin: bool) -> bool {
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.join("SKILL.md").exists()
+            || dir.join("skill.md").exists()
+            || (include_plugin && dir.join(".claude-plugin").exists())
+        {
+            return true;
+        }
+        if dir == stop_root {
+            break;
+        }
+        cur = dir.parent();
+    }
+    false
 }
 
 fn is_inside_skill_root(path: &Path, skill_roots: &HashSet<PathBuf>) -> bool {
@@ -259,6 +577,18 @@ fn read_target_file(
         }
     };
 
+    // Compiled executables cannot be audited as text: report them instead of scanning noise.
+    if let Some(format) = executable_format(&bytes) {
+        anomalies.push(FileAnomaly::UnexpectedExecutableBinary { format });
+        return DiscoveredFile {
+            path: path.to_path_buf(),
+            display_path,
+            kind,
+            content: String::new(),
+            anomalies,
+        };
+    }
+
     let nul_count = bytes.iter().filter(|&&b| b == 0).count();
     if nul_count > 0 {
         anomalies.push(FileAnomaly::ContainsNulBytes { count: nul_count });
@@ -274,7 +604,6 @@ fn read_target_file(
         }
     };
 
-    // Promote generic JSON/JSONC/TOML files that carry MCP server sections.
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -319,8 +648,6 @@ fn read_head_and_tail(path: &Path, total_len: u64) -> std::io::Result<Vec<u8>> {
 }
 
 fn format_display_path(root: &Path, path: &Path, base_dir: Option<&Path>) -> String {
-    // 1. Prefer path relative to base_dir (repo root / CWD) so SARIF URIs always map cleanly
-    //    even when scanning a subdirectory such as `skillguard scan skills`.
     if let Some(base) = base_dir {
         if path.is_relative() {
             let cleaned = strip_leading_curdir(path);
@@ -343,7 +670,6 @@ fn format_display_path(root: &Path, path: &Path, base_dir: Option<&Path>) -> Str
         }
     }
 
-    // 2. Fallback for paths outside base_dir (e.g., `/tmp/some-skill`): strip the scanned dir root.
     if root.is_dir() {
         if let Ok(rel) = path.strip_prefix(root) {
             let cleaned = strip_leading_curdir(rel);
@@ -396,6 +722,13 @@ fn has_agent_ancestor(path: &Path) -> bool {
             false
         }
     })
+}
+
+fn is_binary_asset_ext(ext: Option<&str>) -> bool {
+    match ext {
+        Some(e) => BINARY_ASSET_EXTENSIONS.contains(&e),
+        None => false,
+    }
 }
 
 fn classify_explicit_file(path: &Path) -> FileKind {
@@ -494,19 +827,41 @@ fn classify_discovered_file_in_context(
         return Some(FileKind::SkillMarkdown);
     }
 
-    // 5. Scripts bundled alongside skills/agents/hooks
+    // 5. Scripts & build files bundled alongside skills/agents/hooks
+    if matches!(lower_name.as_str(), "makefile" | "dockerfile" | "justfile") && in_agent_context {
+        return Some(FileKind::Script);
+    }
     if let Some(e) = ext.as_deref() {
         if SCRIPT_EXTENSIONS.contains(&e) && (in_agent_context || include_all) {
             return Some(FileKind::Script);
         }
     }
 
-    // 6. Config files inside a skill tree (e.g. plugin.json, custom json/toml)
-    if in_skill_tree && matches!(ext.as_deref(), Some("json" | "jsonc" | "toml")) {
-        return Some(FileKind::Other);
+    // 6. Inside a skill tree: scan ALL non-binary files (extensionless shebang scripts,
+    //    .yaml, .yml, .go, .php, .bat, .cmd, .lua, .toml, .json, etc.) so attackers cannot
+    //    hide payloads by picking an unlisted extension or omitting the extension.
+    if in_skill_tree && !is_binary_asset_ext(ext.as_deref()) {
+        if matches!(
+            ext.as_deref(),
+            Some("json" | "jsonc" | "toml" | "yaml" | "yml")
+        ) {
+            return Some(FileKind::Other);
+        }
+        return Some(FileKind::Script);
     }
 
-    if include_all {
+    // 7. Extensionless scripts inside agent hook/script/bin dirs (e.g. `.claude/hooks/run`),
+    //    without sweeping internal non-skill state like `~/.claude/file-history/` or ELF binaries.
+    if in_agent_context
+        && ext.is_none()
+        && (has_ancestor_named(path, "hooks")
+            || has_ancestor_named(path, "scripts")
+            || has_ancestor_named(path, "bin"))
+    {
+        return Some(FileKind::Script);
+    }
+
+    if include_all && !is_binary_asset_ext(ext.as_deref()) {
         if matches!(ext.as_deref(), Some("md" | "mdx" | "txt")) {
             return Some(FileKind::SkillMarkdown);
         }

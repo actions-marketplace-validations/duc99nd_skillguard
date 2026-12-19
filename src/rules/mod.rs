@@ -6,8 +6,11 @@ pub mod unicode;
 
 use crate::discovery::{DiscoveredFile, FileAnomaly};
 use crate::model::{Category, Finding, RuleMeta, Severity};
-use crate::normalize::sanitize_for_display;
-use std::collections::HashSet;
+use crate::normalize::{NormalizedText, normalize_for_matching, sanitize_for_display};
+use std::collections::{HashMap, HashSet};
+
+/// Cap identical-rule findings per file so adversarial 60k-line files cannot cause memory/output blowups.
+pub const MAX_FINDINGS_PER_RULE_PER_FILE: usize = 50;
 
 pub const SG_029: RuleMeta = RuleMeta {
     id: "SG-029",
@@ -25,8 +28,8 @@ pub const SG_030: RuleMeta = RuleMeta {
     severity: Severity::High,
     category: Category::UnicodeStealth,
     cwe: "CWE-693",
-    description: "Flags target skill, script, or config files that contain invalid UTF-8, NUL bytes, exceed the 2 MiB size limit, escape via external symlinks, or fail JSON/JSONC parsing.",
-    remediation: "Inspect the file manually for padding, binary smuggling, broken encoding, or malformed JSON/JSONC before trusting it.",
+    description: "Flags target skill, script, or config files that contain invalid UTF-8, NUL bytes, exceed the 2 MiB size limit, escape via external symlinks, or fail JSON/JSONC/TOML parsing.",
+    remediation: "Inspect the file manually for padding, binary smuggling, broken encoding, or malformed JSON/TOML before trusting it.",
 };
 
 pub fn all_rules() -> Vec<RuleMeta> {
@@ -74,27 +77,105 @@ pub struct FileScanOutcome {
     pub max_unsuppressed_severity: Option<Severity>,
 }
 
+/// Precomputed byte-offset index of line starts enabling O(log L) offset->(line, col)
+/// and O(1) line slice retrieval (eliminates O(N^2) scanning on repetitive files).
+pub(crate) struct LineIndex {
+    line_starts: Vec<usize>,
+}
+
+impl LineIndex {
+    pub(crate) fn new(content: &str) -> Self {
+        let mut line_starts = vec![0];
+        for (idx, b) in content.bytes().enumerate() {
+            if b == b'\n' {
+                line_starts.push(idx + 1);
+            }
+        }
+        Self { line_starts }
+    }
+
+    pub(crate) fn line_col(&self, content: &str, byte_offset: usize) -> (usize, usize) {
+        let clamped = floor_char_boundary(content, byte_offset.min(content.len()));
+        let line_idx = self
+            .line_starts
+            .partition_point(|&start| start <= clamped)
+            .saturating_sub(1);
+        let line_start = self.line_starts[line_idx];
+        let col = content[line_start..clamped].chars().count() + 1;
+        (line_idx + 1, col)
+    }
+
+    pub(crate) fn line_text<'a>(&self, content: &'a str, line_num: usize) -> &'a str {
+        let idx = line_num.saturating_sub(1);
+        let Some(&start) = self.line_starts.get(idx) else {
+            return "";
+        };
+        let end = self
+            .line_starts
+            .get(idx + 1)
+            .copied()
+            .unwrap_or(content.len());
+        let slice = &content[start..end];
+        slice.trim_end_matches(['\r', '\n'])
+    }
+}
+
+pub(crate) struct ScanContext {
+    pub(crate) line_index: LineIndex,
+    pub(crate) normalized: NormalizedText,
+}
+
+impl ScanContext {
+    pub(crate) fn new(content: &str) -> Self {
+        Self {
+            line_index: LineIndex::new(content),
+            normalized: normalize_for_matching(content),
+        }
+    }
+}
+
 pub fn scan_file(file: &DiscoveredFile, config: &ScanConfig) -> Vec<Finding> {
     scan_file_detailed(file, config).findings
 }
 
 pub fn scan_file_detailed(file: &DiscoveredFile, config: &ScanConfig) -> FileScanOutcome {
+    let ctx = ScanContext::new(&file.content);
     let mut raw = Vec::new();
     check_file_anomalies(file, &mut raw);
-    unicode::check(file, &mut raw);
-    injection::check(file, &mut raw);
-    exfiltration::check(file, &mut raw);
-    execution::check(file, &mut raw);
-    mcp::check(file, &mut raw);
+    unicode::check(file, &ctx, &mut raw);
+    injection::check(file, &ctx, &mut raw);
+    exfiltration::check(file, &ctx, &mut raw);
+    execution::check(file, &ctx, &mut raw);
+    mcp::check(file, &ctx, &mut raw);
 
     let lines: Vec<&str> = file.content.lines().collect();
     check_inline_ignore_directives(file, &lines, config.allow_inline_ignore, &mut raw);
 
-    // Deduplicate identical (rule_id, line) hits (e.g., from raw + normalized passes).
+    // Sort highest-severity findings first so same-line dedup keeps the highest severity,
+    // and cap per (rule_id, severity) bucket so 50+ Low findings can NEVER crowd out a High/Critical finding.
+    raw.sort_by(|a, b| {
+        b.severity
+            .cmp(&a.severity)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.column.cmp(&b.column))
+    });
+
     let mut seen: HashSet<(String, usize)> = HashSet::new();
+    let mut per_rule_sev_counts: HashMap<(String, Severity), usize> = HashMap::new();
     let deduped: Vec<Finding> = raw
         .into_iter()
         .filter(|f| seen.insert((f.rule_id.clone(), f.line)))
+        .filter(|f| {
+            let count = per_rule_sev_counts
+                .entry((f.rule_id.clone(), f.severity))
+                .or_insert(0);
+            if *count >= MAX_FINDINGS_PER_RULE_PER_FILE {
+                false
+            } else {
+                *count += 1;
+                true
+            }
+        })
         .collect();
 
     let mut suppressed_count = 0usize;
@@ -130,14 +211,16 @@ pub fn scan_file_detailed(file: &DiscoveredFile, config: &ScanConfig) -> FileSca
 
 fn check_file_anomalies(file: &DiscoveredFile, out: &mut Vec<Finding>) {
     for anomaly in &file.anomalies {
-        let (snippet, message) = match anomaly {
+        let (severity, snippet, message) = match anomaly {
             FileAnomaly::InvalidUtf8 { replacement_count } => (
+                Severity::High,
                 "<invalid-utf8-bytes>".to_string(),
                 format!(
                     "File contains {replacement_count} invalid UTF-8 byte sequence(s); decoded lossily (possible scanner evasion)"
                 ),
             ),
             FileAnomaly::ContainsNulBytes { count } => (
+                Severity::High,
                 "<nul-bytes-detected>".to_string(),
                 format!(
                     "Target text/config file contains {count} NUL (0x00) byte(s); scanned lossily (possible binary smuggling or evasion)"
@@ -147,50 +230,63 @@ fn check_file_anomalies(file: &DiscoveredFile, out: &mut Vec<Finding>) {
                 actual_bytes,
                 limit_bytes,
             } => (
+                Severity::High,
                 format!("<file-size:{actual_bytes}-bytes>"),
                 format!(
                     "File size ({actual_bytes} bytes) exceeds {limit_bytes}-byte threshold; scanned head+tail only (possible padding evasion)"
                 ),
             ),
             FileAnomaly::ExternalSymlink { target } => (
+                Severity::Medium,
                 format!("symlink -> {target}"),
                 format!(
                     "Symlink points outside scan root or is dangling (`{target}`); refused to follow"
                 ),
             ),
+            FileAnomaly::UnexpectedExecutableBinary { format } => (
+                Severity::High,
+                format!("<executable-binary:{format}>"),
+                format!(
+                    "Skill tree contains an unexpected compiled executable binary ({format}); skills should ship auditable text/source only"
+                ),
+            ),
             FileAnomaly::ReadError { error } => (
+                Severity::High,
                 "<unreadable-file>".to_string(),
                 format!("Failed to read target file: {error}"),
             ),
         };
 
-        out.push(make_finding(&SG_030, file, 1, 1, &snippet, message));
+        out.push(make_finding_with_severity(
+            &SG_030, severity, file, 1, 1, &snippet, message,
+        ));
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum ParsedIgnoreDirective {
-    /// Strict explicit list of rule IDs (e.g. `SG-017`, `SG-022`), no wildcards or extra prose.
     Explicit(Vec<String>),
-    /// Blanket (`all`, `*`, empty) or malformed / extra hidden payload.
     BlanketOrMalformed,
 }
 
-/// Inspects lines for any `skillguard-ignore` directive and flags blanket directives (always)
-/// or any inline ignore directive when `allow_inline_ignore` is false.
 fn check_inline_ignore_directives(
     file: &DiscoveredFile,
     lines: &[&str],
     allow_inline_ignore: bool,
     out: &mut Vec<Finding>,
 ) {
+    let mut emitted = 0usize;
     for (idx, line) in lines.iter().enumerate() {
+        if emitted >= MAX_FINDINGS_PER_RULE_PER_FILE {
+            break;
+        }
         let Some(parsed) = parse_ignore_directive(line) else {
             continue;
         };
         let line_num = idx + 1;
         match parsed {
             ParsedIgnoreDirective::BlanketOrMalformed => {
+                emitted += 1;
                 out.push(make_finding(
                     &SG_029,
                     file,
@@ -202,6 +298,7 @@ fn check_inline_ignore_directives(
             }
             ParsedIgnoreDirective::Explicit(ids) => {
                 if !allow_inline_ignore {
+                    emitted += 1;
                     out.push(make_finding(
                         &SG_029,
                         file,
@@ -224,7 +321,6 @@ fn parse_ignore_directive(line: &str) -> Option<ParsedIgnoreDirective> {
     let pos = lower.find("skillguard-ignore")?;
     let after_marker = &lower[pos + "skillguard-ignore".len()..];
 
-    // Cut at closing HTML/block comment markers if present.
     let body = after_marker
         .split("-->")
         .next()
@@ -234,7 +330,6 @@ fn parse_ignore_directive(line: &str) -> Option<ParsedIgnoreDirective> {
         .unwrap_or(after_marker)
         .trim();
 
-    // Must explicitly start with `:` followed by one or more valid `SG-NNN` IDs.
     let Some(list_part) = body.strip_prefix(':') else {
         return Some(ParsedIgnoreDirective::BlanketOrMalformed);
     };
@@ -252,7 +347,6 @@ fn parse_ignore_directive(line: &str) -> Option<ParsedIgnoreDirective> {
         if is_valid_rule_id_token(tok) {
             ids.push(tok.to_ascii_uppercase());
         } else {
-            // Wildcards (`all`, `*`) or extra hidden text make the directive invalid/tampered.
             return Some(ParsedIgnoreDirective::BlanketOrMalformed);
         }
     }
@@ -295,8 +389,6 @@ fn is_valid_rule_id_token(tok: &str) -> bool {
         && bytes[5].is_ascii_digit()
 }
 
-/// Checks whether a finding on 1-based `line` is suppressed by a strict explicit
-/// `skillguard-ignore: SG-XXX` directive on the same or immediately preceding line.
 fn is_line_explicitly_suppressed(lines: &[&str], line_num: usize, rule_id: &str) -> bool {
     if line_num == 0 || lines.is_empty() {
         return false;
@@ -366,22 +458,6 @@ pub(crate) fn truncate_snippet(s: &str, max_chars: usize) -> String {
         out.push(ch);
     }
     out
-}
-
-pub(crate) fn byte_offset_to_line_col(content: &str, byte_offset: usize) -> (usize, usize) {
-    let clamped = floor_char_boundary(content, byte_offset.min(content.len()));
-    let prefix = &content[..clamped];
-    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
-    let last_nl = prefix.rfind('\n').map_or(0, |i| i + 1);
-    let col = prefix[last_nl..].chars().count() + 1;
-    (line, col)
-}
-
-pub(crate) fn line_text_at(content: &str, line_num: usize) -> &str {
-    content
-        .lines()
-        .nth(line_num.saturating_sub(1))
-        .unwrap_or("")
 }
 
 fn floor_char_boundary(s: &str, mut idx: usize) -> usize {

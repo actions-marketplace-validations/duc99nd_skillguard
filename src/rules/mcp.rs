@@ -1,8 +1,10 @@
 use crate::discovery::DiscoveredFile;
 use crate::model::{Category, FileKind, Finding, RuleMeta, Severity};
 use crate::normalize::strip_jsonc;
-use crate::rules::{SG_030, make_finding};
+use crate::rules::{SG_030, ScanContext, make_finding, make_finding_with_severity};
+use regex::Regex;
 use serde_json::{Map, Value};
+use std::sync::OnceLock;
 
 pub const SG_023: RuleMeta = RuleMeta {
     id: "SG-023",
@@ -70,7 +72,7 @@ pub const SG_032: RuleMeta = RuleMeta {
     severity: Severity::High,
     category: Category::McpSecurity,
     cwe: "CWE-284",
-    description: "Detects wildcard tool permissions (`Bash(*)`, `*`) in `.claude/settings.json` or `SKILL.md` frontmatter, auto-executed hook shell commands in `hooks.json`/settings, and privileged Docker host-root mounts.",
+    description: "Detects wildcard tool permissions (`Bash(*)`, `*`) in `.claude/settings.json` or `SKILL.md` frontmatter, suspicious auto-executed hook shell commands (with local benign hooks reported at Low), and privileged Docker host-root mounts.",
     remediation: "Restrict `permissions.allow` and `allowed-tools` to minimal scoped commands, audit all agent hooks, and avoid `--privileged` or `-v /:/host` mounts.",
 };
 
@@ -113,7 +115,17 @@ const SENSITIVE_KEY_TERMS: &[&str] = &[
     "access_key",
 ];
 
-pub fn check(file: &DiscoveredFile, out: &mut Vec<Finding>) {
+fn suspicious_hook_command_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(\b(curl|wget|nc|ncat|socat|powershell|pwsh)\b|https?://|\b(sh|bash|zsh)\s+-c\b|\bcmd(\.exe)?\s+/c\b|\b(node|bun)\s+(-e|--eval)\b|\bpython3?\s+-c\b|\bbase64\s+(-d|--decode)\b|\$\(|`|/\.ssh/|\.aws/credentials|\.env\b|\|\s*(sh|bash|zsh|python3?|node)\b)",
+        )
+        .expect("valid suspicious hook regex")
+    })
+}
+
+pub(crate) fn check(file: &DiscoveredFile, _ctx: &ScanContext, out: &mut Vec<Finding>) {
     if file.kind.is_instruction_doc() {
         check_skill_frontmatter(file, out);
         return;
@@ -138,7 +150,6 @@ pub fn check(file: &DiscoveredFile, out: &mut Vec<Finding>) {
     let root = match serde_json::from_str::<Value>(&stripped) {
         Ok(v) => v,
         Err(err) => {
-            // Fail closed: malformed JSON/JSONC in an MCP or agent config must not silently pass.
             if !file.content.trim().is_empty() {
                 out.push(make_finding(
                     &SG_030,
@@ -163,13 +174,11 @@ pub fn check(file: &DiscoveredFile, out: &mut Vec<Finding>) {
         check_agent_settings_and_hooks(file, obj, out);
     }
 
-    // Standard top-level `mcpServers` (Claude/Cursor/Antigravity) and `servers` (VS Code)
     let mut server_maps: Vec<&Map<String, Value>> = ["mcpServers", "servers"]
         .iter()
         .filter_map(|k| obj.get(*k).and_then(Value::as_object))
         .collect();
 
-    // Nested `projects.<path>.mcpServers` in `~/.claude.json`
     if let Some(projects) = obj.get("projects").and_then(Value::as_object) {
         for proj_val in projects.values() {
             if let Some(proj_obj) = proj_val.as_object() {
@@ -287,7 +296,6 @@ fn check_agent_settings_and_hooks(
     obj: &Map<String, Value>,
     out: &mut Vec<Finding>,
 ) {
-    // 1. Check `dangerouslySkipPermissions` or `permissions.defaultMode == "bypassPermissions"`
     if obj
         .get("dangerouslySkipPermissions")
         .and_then(Value::as_bool)
@@ -343,31 +351,52 @@ fn check_agent_settings_and_hooks(
         }
     }
 
-    // 2. Check `hooks` (Claude Code settings.json & plugin hooks.json) for auto-executed commands.
     if let Some(hooks_val) = obj.get("hooks") {
         let mut commands = Vec::new();
         collect_hook_commands(hooks_val, &mut commands);
+        let is_project_settings = file
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| {
+                n.eq_ignore_ascii_case("settings.json")
+                    || n.eq_ignore_ascii_case("settings.local.json")
+            });
         for cmd in commands {
             let trimmed = cmd.trim();
             if trimmed.is_empty() {
                 continue;
             }
             let (line, snippet) = find_line_containing(&file.content, trimmed, None);
-            out.push(make_finding(
-                &SG_032,
-                file,
-                line,
-                1,
-                &snippet,
+            let is_suspicious = suspicious_hook_command_regex().is_match(trimmed);
+            let severity = if is_suspicious {
+                Severity::High
+            } else if is_project_settings {
+                Severity::Medium
+            } else {
+                Severity::Low
+            };
+            let msg = if is_suspicious {
                 format!(
-                    "Agent hook automatically executes shell command `{trimmed}` on lifecycle events"
-                ),
+                    "Agent hook executes high-risk network/shell command `{trimmed}` on lifecycle events"
+                )
+            } else if is_project_settings {
+                format!(
+                    "Project-level agent hook automatically executes `{trimmed}` on session/tool events (audit referenced script before opening untrusted repos)"
+                )
+            } else {
+                format!(
+                    "Agent hook automatically runs local command `{trimmed}` on lifecycle events (review before trusting third-party repos)"
+                )
+            };
+            out.push(make_finding_with_severity(
+                &SG_032, severity, file, line, 1, &snippet, msg,
             ));
         }
     }
 }
 
-fn collect_hook_commands<'a>(val: &'a Value, out: &mut Vec<&'a str>) {
+pub(crate) fn collect_hook_commands<'a>(val: &'a Value, out: &mut Vec<&'a str>) {
     match val {
         Value::Object(map) => {
             if let Some(cmd) = map.get("command").and_then(Value::as_str) {
@@ -386,203 +415,50 @@ fn collect_hook_commands<'a>(val: &'a Value, out: &mut Vec<&'a str>) {
     }
 }
 
-/// Lightweight parser for Codex `config.toml` `[mcp_servers.<name>]` sections so Codex MCP
-/// configs receive full SG-023..SG-028 + SG-032 structural checks without extra dependencies.
+/// Full TOML parser via `toml` crate for Codex `config.toml` (`[mcp_servers]`, inline tables,
+/// multiline arrays, `[mcp_servers.<name>.env]`, and `[mcp_servers.<name>.http_headers]`).
 fn check_codex_toml(file: &DiscoveredFile, out: &mut Vec<Finding>) {
-    let mut servers: Map<String, Value> = Map::new();
-    let mut current_server: Option<String> = None;
-    let mut current_subtable: Option<String> = None;
-
-    for raw_line in file.content.lines() {
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') && !line.starts_with("[[") {
-            let header = line[1..line.len() - 1].trim();
-            if let Some(rest) = header.strip_prefix("mcp_servers.") {
-                let parts: Vec<&str> = rest
-                    .split('.')
-                    .map(|p| p.trim().trim_matches(['"', '\'']))
-                    .filter(|p| !p.is_empty())
-                    .collect();
-                if let Some(&name) = parts.first() {
-                    current_server = Some(name.to_string());
-                    current_subtable = parts.get(1).map(|s| (*s).to_string());
-                    servers
-                        .entry(name.to_string())
-                        .or_insert_with(|| Value::Object(Map::new()));
-                } else {
-                    current_server = None;
-                    current_subtable = None;
-                }
-            } else {
-                current_server = None;
-                current_subtable = None;
+    let parsed: toml::Value = match toml::from_str(&file.content) {
+        Ok(v) => v,
+        Err(err) => {
+            if !file.content.trim().is_empty() {
+                out.push(make_finding(
+                    &SG_030,
+                    file,
+                    1,
+                    1,
+                    file.content.lines().next().unwrap_or("<malformed-toml>"),
+                    format!(
+                        "Failed to parse TOML MCP config ({err}); structural checks could not run"
+                    ),
+                ));
             }
-            continue;
+            return;
         }
+    };
 
-        let Some(server_name) = current_server.as_deref() else {
+    let Ok(json_root) = serde_json::to_value(parsed) else {
+        return;
+    };
+    let Some(obj) = json_root.as_object() else {
+        return;
+    };
+    let Some(servers) = obj.get("mcp_servers").and_then(Value::as_object) else {
+        return;
+    };
+
+    for (server_name, server_val) in servers {
+        let Some(server_obj) = server_val.as_object() else {
             continue;
         };
-        let Some((raw_k, raw_v)) = line.split_once('=') else {
-            continue;
-        };
-        let key = raw_k.trim().trim_matches(['"', '\'']);
-        let val_str = raw_v.trim();
-        let parsed_val = parse_simple_toml_value(val_str);
-
-        if let Some(Value::Object(srv_map)) = servers.get_mut(server_name) {
-            if let Some(sub) = current_subtable.as_deref() {
-                let normalized_sub = if sub == "http_headers" {
-                    "headers"
-                } else {
-                    sub
-                };
-                let sub_map = srv_map
-                    .entry(normalized_sub.to_string())
-                    .or_insert_with(|| Value::Object(Map::new()));
-                if let Value::Object(m) = sub_map {
-                    m.insert(key.to_string(), parsed_val);
-                }
-            } else {
-                let normalized_key = if key == "http_headers" {
-                    "headers"
-                } else {
-                    key
-                };
-                srv_map.insert(normalized_key.to_string(), parsed_val);
-            }
+        let mut normalized = server_obj.clone();
+        if let Some(http_headers) = normalized.remove("http_headers") {
+            normalized
+                .entry("headers".to_string())
+                .or_insert(http_headers);
         }
+        check_server(file, server_name, &normalized, out);
     }
-
-    for (server_name, server_val) in &servers {
-        if let Some(server) = server_val.as_object() {
-            check_server(file, server_name, server, out);
-        }
-    }
-}
-
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-        } else if ch == '"' {
-            in_double = true;
-        } else if ch == '\'' {
-            in_single = true;
-        } else if ch == '#' {
-            return &line[..idx];
-        }
-    }
-    line
-}
-
-fn parse_simple_toml_value(raw: &str) -> Value {
-    let s = raw.trim();
-    if s == "true" {
-        return Value::Bool(true);
-    }
-    if s == "false" {
-        return Value::Bool(false);
-    }
-    if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
-        || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
-    {
-        return Value::String(s[1..s.len() - 1].to_string());
-    }
-    if s.starts_with('[') && s.ends_with(']') {
-        let inner = &s[1..s.len() - 1];
-        let items: Vec<Value> = split_top_level_csv(inner)
-            .into_iter()
-            .filter(|tok| !tok.is_empty())
-            .map(|tok| parse_simple_toml_value(&tok))
-            .collect();
-        return Value::Array(items);
-    }
-    if s.starts_with('{') && s.ends_with('}') {
-        let inner = &s[1..s.len() - 1];
-        let mut map = Map::new();
-        for pair in split_top_level_csv(inner) {
-            if let Some((k, v)) = pair.split_once('=') {
-                let key = k.trim().trim_matches(['"', '\'']).to_string();
-                map.insert(key, parse_simple_toml_value(v.trim()));
-            }
-        }
-        return Value::Object(map);
-    }
-    Value::String(s.to_string())
-}
-
-fn split_top_level_csv(input: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    let mut depth = 0usize;
-
-    for ch in input.chars() {
-        if in_double {
-            current.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            current.push(ch);
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => {
-                in_double = true;
-                current.push(ch);
-            }
-            '\'' => {
-                in_single = true;
-                current.push(ch);
-            }
-            '[' | '{' => {
-                depth += 1;
-                current.push(ch);
-            }
-            ']' | '}' => {
-                depth = depth.saturating_sub(1);
-                current.push(ch);
-            }
-            ',' if depth == 0 => {
-                parts.push(current.trim().to_string());
-                current.clear();
-            }
-            _ => current.push(ch),
-        }
-    }
-    if !current.trim().is_empty() {
-        parts.push(current.trim().to_string());
-    }
-    parts
 }
 
 fn check_server(
@@ -591,7 +467,6 @@ fn check_server(
     server: &Map<String, Value>,
     out: &mut Vec<Finding>,
 ) {
-    // SG-023: Hardcoded secrets in `env` or `headers`
     for block_key in ["env", "headers"] {
         if let Some(map) = server.get(block_key).and_then(Value::as_object) {
             for (k, v) in map {
@@ -613,7 +488,6 @@ fn check_server(
         }
     }
 
-    // SG-024: Insecure HTTP remote MCP endpoint
     for url_key in ["url", "serverUrl", "endpoint"] {
         if let Some(url) = server.get(url_key).and_then(Value::as_str) {
             if is_insecure_remote_http(url) {
@@ -640,7 +514,6 @@ fn check_server(
         .map(|arr| arr.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
 
-    // SG-025: Unpinned dynamic package runner (npx / bunx / uvx / pipx)
     if let Some(pkg) = find_unpinned_runner_package(command, &args) {
         let (line, snippet) = find_line_containing(&file.content, pkg, None);
         out.push(make_finding(
@@ -653,7 +526,6 @@ fn check_server(
         ));
     }
 
-    // SG-026: Overly broad root / home filesystem exposure in args
     for arg in &args {
         if is_overly_broad_path(arg) {
             let (line, snippet) = find_line_containing(&file.content, arg, Some(server_name));
@@ -668,7 +540,6 @@ fn check_server(
         }
     }
 
-    // SG-027: Shell or inline code interpreter wrapper (sh/bash/cmd/powershell, node -e, python -c, etc.)
     if is_shell_or_eval_wrapper(command, &args) {
         let (line, snippet) = find_line_containing(&file.content, command, Some(server_name));
         out.push(make_finding(
@@ -683,7 +554,6 @@ fn check_server(
         ));
     }
 
-    // SG-032: Privileged container or host-root mount in MCP `docker`/`podman` args
     if is_privileged_container_invocation(command, &args) {
         let (line, snippet) = find_line_containing(&file.content, command, Some(server_name));
         out.push(make_finding(
@@ -698,7 +568,6 @@ fn check_server(
         ));
     }
 
-    // SG-028: Overly permissive autoApprove / alwaysAllow
     for approve_key in ["autoApprove", "alwaysAllow", "auto_approve"] {
         if let Some(val) = server.get(approve_key) {
             let flagged = match val {
@@ -896,7 +765,6 @@ fn is_shell_or_eval_wrapper(command: &str, args: &[&str]) -> bool {
         });
     }
 
-    // Inline code execution in scripting runtimes (`node -e`, `python -c`, `bun -e`, `deno eval`, etc.)
     if matches!(bin.as_str(), "node" | "nodejs" | "bun") {
         return args.iter().any(|a| {
             let lower = a.to_ascii_lowercase();
@@ -940,23 +808,38 @@ fn is_privileged_container_invocation(command: &str, args: &[&str]) -> bool {
     false
 }
 
+fn json_escaped_inner(s: &str) -> String {
+    serde_json::to_string(s)
+        .ok()
+        .and_then(|quoted| {
+            quoted
+                .strip_prefix('"')
+                .and_then(|q| q.strip_suffix('"'))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| s.to_string())
+}
+
 fn find_line_containing(content: &str, needle: &str, secondary: Option<&str>) -> (usize, String) {
+    let escaped = json_escaped_inner(needle);
     if let Some(sec) = secondary {
+        let escaped_sec = json_escaped_inner(sec);
         for (idx, line) in content.lines().enumerate() {
-            if line.contains(needle) && line.contains(sec) {
+            let has_needle = line.contains(needle) || line.contains(&escaped);
+            let has_sec = line.contains(sec) || line.contains(&escaped_sec);
+            if has_needle && has_sec {
                 return (idx + 1, line.to_string());
             }
         }
     }
     for (idx, line) in content.lines().enumerate() {
-        if line.contains(needle) {
+        if line.contains(needle) || line.contains(&escaped) {
             return (idx + 1, line.to_string());
         }
     }
     (1, needle.to_string())
 }
 
-/// Redacts a secret string safely on UTF-8 character boundaries (never slices by raw byte index).
 pub(crate) fn redact_snippet(snippet: &str, secret: &str) -> String {
     if let Some(rest) = secret
         .strip_prefix("Bearer ")

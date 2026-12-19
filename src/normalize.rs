@@ -48,14 +48,23 @@ pub const fn is_variation_selector_supplement(c: char) -> bool {
     matches!(c as u32, 0xE0100..=0xE01EF)
 }
 
+/// Returns true for BMP Variation Selectors (U+FE00..=U+FE0F).
+pub const fn is_bmp_variation_selector(c: char) -> bool {
+    matches!(c as u32, 0xFE00..=0xFE0F)
+}
+
 /// Returns true for invisible / zero-width / filler characters that should never appear raw
 /// in terminal output or bypass pattern matching.
 pub const fn is_invisible_or_filler(c: char) -> bool {
     matches!(
         c as u32,
         0x00AD
+            | 0x034F
             | 0x115F
             | 0x1160
+            | 0x17B4
+            | 0x17B5
+            | 0x180E
             | 0x200B..=0x200D
             | 0x2060..=0x2064
             | 0x3164
@@ -70,6 +79,7 @@ const fn is_stripped_in_normalized(c: char) -> bool {
         || is_any_bidi(c)
         || is_tag_block(c)
         || is_variation_selector_supplement(c)
+        || is_bmp_variation_selector(c)
         || is_invisible_or_filler(c)
 }
 
