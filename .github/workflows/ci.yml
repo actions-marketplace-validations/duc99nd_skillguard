@@ -88,3 +88,36 @@ jobs:
         run: |
           echo "outcome=$OUTCOME exit-code=$EXIT_CODE install-method=$METHOD"
           [ "$OUTCOME" = "failure" ] && [ "$EXIT_CODE" = "1" ] && [ "$METHOD" = "source" ]
+
+  published-action:
+    name: Published action @v0 (${{ matrix.os }})
+    # Exercises the action the way other repositories use it: fetched from the published
+    # floating tag, with the verified prebuilt binary and a SARIF upload.
+    if: github.event_name == 'push'
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Scan this repository
+        id: scan
+        uses: duc99nd/skillguard@v0
+        with:
+          path: "."
+          exclude-paths: tests/fixtures
+          install-mode: binary
+          verify-attestation: required
+          upload-sarif: ${{ matrix.os == 'ubuntu-latest' }}
+      - name: Assert the verified release binary was used
+        shell: bash
+        env:
+          METHOD: ${{ steps.scan.outputs.install-method }}
+          EXIT_CODE: ${{ steps.scan.outputs.exit-code }}
+        run: |
+          echo "install-method=$METHOD exit-code=$EXIT_CODE"
+          [ "$METHOD" = "binary" ] && [ "$EXIT_CODE" = "0" ]
