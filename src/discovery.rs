@@ -68,6 +68,8 @@ pub enum FileAnomaly {
 
 /// Maximum ancestor directories inspected when checking whether a scan root sits inside a skill.
 const MAX_ANCESTOR_DEPTH: usize = 32;
+/// Maximum open directory descriptors per `WalkDir` traversal so deep trees cannot exhaust low OS `RLIMIT_NOFILE`.
+const MAX_OPEN_WALK_FDS: usize = 64;
 /// Bytes sniffed to decide whether a file with a binary-looking extension is really text.
 const SNIFF_BYTES: usize = 8 * 1024;
 
@@ -133,10 +135,12 @@ fn scan_directory_root(
     // - build/dist/vendor/target/coverage are pruned unless inside an agent or skill tree.
     let mut file_entries: Vec<PathBuf> = Vec::new();
     let mut symlink_entries: Vec<PathBuf> = Vec::new();
+    let mut walk_errors: Vec<(PathBuf, usize, String)> = Vec::new();
     let mut skill_roots: HashSet<PathBuf> = HashSet::new();
 
     let walker = WalkDir::new(root)
         .follow_links(false)
+        .max_open(MAX_OPEN_WALK_FDS)
         .into_iter()
         .filter_entry(|entry| {
             if entry.depth() == 0 || !entry.file_type().is_dir() {
@@ -160,7 +164,15 @@ fn scan_directory_root(
             true
         });
 
-    for entry in walker.flatten() {
+    for res in walker {
+        let entry = match res {
+            Ok(e) => e,
+            Err(err) => {
+                let err_path = err.path().unwrap_or(root).to_path_buf();
+                walk_errors.push((err_path, err.depth(), err.to_string()));
+                continue;
+            }
+        };
         let path = entry.path();
         let name = entry.file_name().to_string_lossy();
         if entry.path_is_symlink() {
@@ -203,6 +215,27 @@ fn scan_directory_root(
         scanned_canonical: &mut scanned_canonical,
     };
 
+    // Report unreadable directories/entries inside relevant scan trees fail-closed (SG-030)
+    // instead of silently skipping them.
+    for (err_path, depth, error) in walk_errors {
+        let err_in_tree = in_tree(&err_path);
+        let classified = classify_discovered_file_in_context(&err_path, include_all, err_in_tree);
+        if depth == 0
+            || err_in_tree
+            || has_agent_ancestor(&err_path)
+            || include_all
+            || classified.is_some()
+        {
+            ctx.results.push(DiscoveredFile {
+                display_path: format_display_path(root, &err_path, effective_base),
+                path: err_path,
+                kind: classified.unwrap_or(FileKind::Other),
+                content: String::new(),
+                anomalies: vec![FileAnomaly::ReadError { error }],
+            });
+        }
+    }
+
     // Pass 2: classify and read all regular target files.
     for path in &file_entries {
         ctx.consider(path, path, in_tree(path));
@@ -234,14 +267,38 @@ fn scan_directory_root(
                     let kind = classified_kind.unwrap_or_else(|| classify_explicit_file(link_path));
                     ctx.push_resolved(&resolved, link_path, kind);
                 } else if resolved.is_dir() {
-                    for entry in WalkDir::new(&resolved)
+                    for res in WalkDir::new(&resolved)
                         .follow_links(false)
+                        .max_open(MAX_OPEN_WALK_FDS)
                         .into_iter()
                         .filter_entry(|e| {
                             e.depth() == 0 || e.file_name().to_string_lossy() != ".git"
                         })
-                        .flatten()
                     {
+                        let entry = match res {
+                            Ok(e) => e,
+                            Err(err) => {
+                                let virtual_path = err
+                                    .path()
+                                    .and_then(|p| p.strip_prefix(&resolved).ok())
+                                    .map(|rel| link_path.join(rel))
+                                    .unwrap_or_else(|| link_path.clone());
+                                ctx.results.push(DiscoveredFile {
+                                    display_path: format_display_path(
+                                        root,
+                                        &virtual_path,
+                                        effective_base,
+                                    ),
+                                    path: virtual_path,
+                                    kind: FileKind::Other,
+                                    content: String::new(),
+                                    anomalies: vec![FileAnomaly::ReadError {
+                                        error: err.to_string(),
+                                    }],
+                                });
+                                continue;
+                            }
+                        };
                         if !entry.file_type().is_file() {
                             continue;
                         }
