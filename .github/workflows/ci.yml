@@ -26,6 +26,15 @@ jobs:
       - name: Release build
         run: cargo build --release --locked
 
+  deny:
+    name: cargo-deny (advisories, licenses, sources)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+
   installer:
     name: Release binary installer (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -60,6 +69,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Scan clean fixtures
+        id: clean
         uses: ./
         with:
           path: tests/fixtures/clean
@@ -74,6 +84,40 @@ jobs:
         env:
           OUTCOME: ${{ steps.bad.outcome }}
           EXIT_CODE: ${{ steps.bad.outputs.exit-code }}
+          METHOD: ${{ steps.clean.outputs.install-method }}
         run: |
-          echo "outcome=$OUTCOME exit-code=$EXIT_CODE"
-          [ "$OUTCOME" = "failure" ] && [ "$EXIT_CODE" = "1" ]
+          echo "outcome=$OUTCOME exit-code=$EXIT_CODE install-method=$METHOD"
+          [ "$OUTCOME" = "failure" ] && [ "$EXIT_CODE" = "1" ] && [ "$METHOD" = "source" ]
+
+  published-action:
+    name: Published action @v0 (${{ matrix.os }})
+    # Exercises the action the way other repositories use it: fetched from the published
+    # floating tag, with the verified prebuilt binary and a SARIF upload.
+    if: github.event_name == 'push'
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Scan this repository
+        id: scan
+        uses: duc99nd/skillguard@v0
+        with:
+          path: "."
+          exclude-paths: tests/fixtures
+          install-mode: binary
+          verify-attestation: required
+          upload-sarif: ${{ matrix.os == 'ubuntu-latest' }}
+      - name: Assert the verified release binary was used
+        shell: bash
+        env:
+          METHOD: ${{ steps.scan.outputs.install-method }}
+          EXIT_CODE: ${{ steps.scan.outputs.exit-code }}
+        run: |
+          echo "install-method=$METHOD exit-code=$EXIT_CODE"
+          [ "$METHOD" = "binary" ] && [ "$EXIT_CODE" = "0" ]

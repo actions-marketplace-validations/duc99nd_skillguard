@@ -35,7 +35,7 @@ inputs:
     required: false
     default: "false"
   install-mode:
-    description: "How to get the skillguard binary: `auto` (checksum-verified release binary when the action is pinned to a release tag or its commit SHA, otherwise build from source), `binary` (require the release binary), or `source` (always build with cargo)"
+    description: "How to get the skillguard binary: `auto` (checksum-verified release binary when the action is referenced by a release tag, its commit SHA, or a floating tag such as `v0` pointing to that commit; otherwise build from source), `binary` (require the release binary), or `source` (always build with cargo)"
     required: false
     default: "auto"
   verify-attestation:
@@ -47,6 +47,9 @@ outputs:
   exit-code:
     description: "skillguard exit code (0 = below threshold, 1 = threshold met, 2 = error)"
     value: ${{ steps.scan.outputs.exit_code }}
+  install-method:
+    description: "How the binary was obtained: `binary` (verified release download) or `source` (cargo build)"
+    value: ${{ steps.install.outputs.bin != '' && 'binary' || 'source' }}
 
 runs:
   using: "composite"
@@ -116,7 +119,7 @@ runs:
 
     - name: Upload SARIF to GitHub Code Scanning
       if: always() && inputs.upload-sarif == 'true' && hashFiles('skillguard.sarif') != ''
-      uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
+      uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
       with:
         sarif_file: skillguard.sarif
 
