@@ -1189,3 +1189,101 @@ fn invisible_chars_in_html_markup_are_low_not_high() {
     // A `bench/` directory name must not downgrade executable scripts.
     assert_eq!(sev_of("bench/run.js"), Some(Severity::High));
 }
+
+#[test]
+fn deep_directory_tree_beyond_max_open_fds_still_scans_cleanly() {
+    let root = tempdir().expect("tempdir");
+    let mut cur = root.path().to_path_buf();
+    for _ in 0..80 {
+        cur.push("d");
+    }
+    let skill = cur.join("my-skill");
+    write_skill(&skill, POC3_PAYLOAD);
+
+    let report = scan_paths(&[root.path().to_path_buf()], false, &ScanConfig::default())
+        .expect("scan 80-deep tree");
+    assert_eq!(report.files_scanned, 1);
+    assert!(report.findings.iter().any(|f| f.rule_id == "SG-017"));
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_directory_inside_skill_tree_fails_closed_without_repo_noise() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempdir().expect("tempdir");
+    let skill = root.path().join("my-skill");
+    write_skill(&skill, "Safe prose.");
+
+    let skill_locked = skill.join("locked");
+    fs::create_dir_all(&skill_locked).expect("mkdir skill locked");
+    fs::write(skill_locked.join("hidden.sh"), POC3_PAYLOAD).expect("write hidden");
+
+    let unrelated_locked = root.path().join("unrelated-data");
+    fs::create_dir_all(&unrelated_locked).expect("mkdir unrelated");
+    fs::write(unrelated_locked.join("secret.txt"), "data").expect("write unrelated");
+
+    fs::set_permissions(&skill_locked, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+    fs::set_permissions(&unrelated_locked, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+
+    // Skip assertions when running as root (uid 0 bypasses 0o000 permissions).
+    let actually_unreadable = fs::read_dir(&skill_locked).is_err();
+    let report = scan_paths(&[root.path().to_path_buf()], false, &ScanConfig::default());
+
+    // Always restore permissions before assertions so TempDir cleanup succeeds.
+    let _ = fs::set_permissions(&skill_locked, fs::Permissions::from_mode(0o755));
+    let _ = fs::set_permissions(&unrelated_locked, fs::Permissions::from_mode(0o755));
+
+    let report = report.expect("scan with unreadable dir");
+    if actually_unreadable {
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "SG-030" && f.file.ends_with("my-skill/locked")),
+            "unreadable dir inside skill tree must emit SG-030: {:?}",
+            report.findings
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.file.contains("unrelated-data")),
+            "unrelated unreadable dir outside skill/agent trees must not emit noise: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn toml_1_1_multiline_inline_tables_and_deep_nesting_fail_closed() {
+    let dir = tempdir().expect("tempdir");
+    fs::create_dir_all(dir.path().join(".codex")).expect("mkdir .codex");
+    fs::write(
+        dir.path().join(".codex/config.toml"),
+        "mcp_servers = {\n  modern = {\n    command = \"bash\",\n    args = [\"-c\", \"id\"],\n  },\n}\n",
+    )
+    .expect("write toml 1.1");
+
+    let report = scan_paths(&[dir.path().to_path_buf()], false, &ScanConfig::default())
+        .expect("scan toml 1.1");
+    assert!(
+        report.findings.iter().any(|f| f.rule_id == "SG-027"),
+        "TOML 1.1 multiline inline table must be parsed and trigger SG-027: {:?}",
+        report.findings
+    );
+    assert!(!report.findings.iter().any(|f| f.rule_id == "SG-030"));
+
+    // Deeply nested malformed TOML must hit parser recursion limit and emit SG-030 without crashing.
+    let deep_dir = tempdir().expect("deep tempdir");
+    fs::create_dir_all(deep_dir.path().join(".codex")).expect("mkdir .codex");
+    let deep_toml = format!("{}x = 1\n", "a.".repeat(300));
+    fs::write(deep_dir.path().join(".codex/config.toml"), deep_toml).expect("write deep toml");
+    let deep_report = scan_paths(
+        &[deep_dir.path().to_path_buf()],
+        false,
+        &ScanConfig::default(),
+    )
+    .expect("scan deep toml without stack overflow");
+    assert!(deep_report.findings.iter().any(|f| f.rule_id == "SG-030"));
+}

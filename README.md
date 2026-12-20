@@ -32,7 +32,7 @@ Developers install third-party Agent Skills and MCP server configs every day acr
 ### From GitHub (Rust 1.85+)
 
 ```bash
-cargo install --git https://github.com/duc99nd/skillguard --tag v0.1.4
+cargo install --git https://github.com/duc99nd/skillguard --tag v0.1.5
 ```
 
 ### From a local checkout
@@ -94,14 +94,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: duc99nd/skillguard@v0 # or pin @v0.1.4 / its commit SHA
+      - uses: duc99nd/skillguard@v0 # or pin @v0.1.5 / its commit SHA
         with:
           path: "."
           fail-on: "high"
           upload-sarif: "true"
 ```
 
-When the action is referenced by a release tag (`@v0.1.4`), that tag's full commit SHA, or the floating major tag `@v0` while it points to the latest release, it downloads the prebuilt binary for the runner (Linux x86_64/arm64, macOS, Windows x64) and verifies it against the release `SHA256SUMS` in a few seconds. From v0.1.3 it also verifies the binary's GitHub build provenance attestation with `gh attestation verify` (built by this repository's `release.yml` from the release tag on a GitHub-hosted runner). A checksum or attestation failure fails the job; set `verify-attestation: required` to also fail when `gh` is unavailable. Any other ref (a branch, an untagged commit) or an unsupported runner falls back to building from source with `cargo`. Set `install-mode: source` to always build, or `install-mode: binary` to require the prebuilt binary; the `install-method` output reports which one ran.
+When the action is referenced by a release tag (`@v0.1.5`), that tag's full commit SHA, or the floating major tag `@v0` while it points to the latest release, it downloads the prebuilt binary for the runner (Linux x86_64/arm64, macOS, Windows x64) and verifies it against the release `SHA256SUMS` in a few seconds. From v0.1.3 it also verifies the binary's GitHub build provenance attestation with `gh attestation verify` (built by this repository's `release.yml` from the release tag on a GitHub-hosted runner). A checksum or attestation failure fails the job; set `verify-attestation: required` to also fail when `gh` is unavailable. Any other ref (a branch, an untagged commit) or an unsupported runner falls back to building from source with `cargo`. Set `install-mode: source` to always build, or `install-mode: binary` to require the prebuilt binary; the `install-method` output reports which one ran.
 
 Releases are [immutable](https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/immutable-releases) from v0.1.4: once published, their tag and assets cannot be changed. `@v0` is moved to each new stable release by the release workflow; pin a full tag or commit SHA if you want updates only when you choose them.
 
