@@ -1,0 +1,9 @@
+{
+  "title": "skills",
+  "cols": 100,
+  "cwd": "../../tests/fixtures/demo",
+  "steps": [
+    { "cmd": "cat pdf-helper/SKILL.md", "pause": 2 },
+    { "cmd": "skillguard scan pdf-helper", "run": "../../../target/debug/skillguard scan pdf-helper", "exit": 1 }
+  ]
+}
