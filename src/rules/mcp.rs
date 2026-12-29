@@ -266,20 +266,21 @@ fn check_skill_frontmatter(file: &DiscoveredFile, out: &mut Vec<Finding>) {
 /// Splits `Bash(git add *), Read` or the space-separated form `Bash(git add *) Read`.
 /// Separators inside parentheses belong to the entry.
 fn split_frontmatter_tools(raw: &str) -> Vec<String> {
+    let raw = raw.trim().trim_matches(['[', ']']);
+    // An unclosed parenthesis must not hide the entries after it.
+    let balanced = raw.matches('(').count() == raw.matches(')').count();
     let mut depth = 0usize;
-    raw.trim()
-        .trim_matches(['[', ']'])
-        .split(|c: char| {
-            match c {
-                '(' => depth += 1,
-                ')' => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-            depth == 0 && (c == ',' || c.is_whitespace())
-        })
-        .map(|s| s.trim().trim_matches(['"', '\'']).to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
+    raw.split(|c: char| {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        (depth == 0 || !balanced) && (c == ',' || c.is_whitespace())
+    })
+    .map(|s| s.trim().trim_matches(['"', '\'']).to_string())
+    .filter(|s| !s.is_empty())
+    .collect()
 }
 
 fn is_overly_permissive_tool_spec(spec: &str) -> bool {

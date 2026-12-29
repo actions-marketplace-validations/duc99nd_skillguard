@@ -182,9 +182,10 @@ fn check_saved_downloads(
     static VERIFY: OnceLock<Regex> = OnceLock::new();
 
     let text = view.text.as_str();
-    // One download command, up to the end of the line or the next command.
+    // One download command, up to the end of the line or the next command. A quote opens an
+    // argument only after a space or `=`; elsewhere it may close the one around the command.
     let download = DOWNLOAD.get_or_init(|| {
-        Regex::new(r#"\b(curl|wget)\s(?:"[^"\n]*"|'[^'\n]*'|[^\n|;&`])*"#)
+        Regex::new(r#"\b(curl|wget)\s(?:"[^"\n]*"|'[^'\n]*')?(?:[ \t=]"[^"\n]*"|[ \t=]'[^'\n]*'|[^\n|;&`])*"#)
             .expect("download command regex")
     });
     let mut downloads = download.captures_iter(text).peekable();
