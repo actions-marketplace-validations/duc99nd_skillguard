@@ -279,6 +279,26 @@ pub fn find_mixed_script_homoglyph(line: &str) -> Option<(usize, String, char)> 
 /// Builds a normalized view of `raw` for evasion-resistant regex matching while keeping
 /// a byte offset map back to `raw`.
 pub fn normalize_for_matching(raw: &str) -> NormalizedText {
+    normalize(raw, true)
+}
+
+/// Like [`normalize_for_matching`], but joins the lines around a `\<newline>` without a space,
+/// as a shell does, so a command name split over two lines (`cu\` above `rl`) is whole again.
+/// Returns `None` when no word in `raw` is split that way.
+pub fn normalize_with_joined_lines(raw: &str) -> Option<NormalizedText> {
+    let is_word = |c: Option<char>| c.is_some_and(|c| !c.is_whitespace());
+    let splits_word = raw.match_indices('\\').any(|(at, _)| {
+        let rest = &raw[at + 1..];
+        rest.strip_prefix("\r\n")
+            .or_else(|| rest.strip_prefix('\n'))
+            .is_some_and(|next| {
+                is_word(next.chars().next()) && is_word(raw[..at].chars().next_back())
+            })
+    });
+    splits_word.then(|| normalize(raw, false))
+}
+
+fn normalize(raw: &str, space_at_continuation: bool) -> NormalizedText {
     let mut text = String::with_capacity(raw.len());
     let mut byte_map = Vec::with_capacity(raw.len());
     let mut iter = raw.char_indices().peekable();
@@ -293,8 +313,10 @@ pub fn normalize_for_matching(raw: &str) -> NormalizedText {
             if let Some(&(_, next_ch)) = iter.peek() {
                 if next_ch == '\n' {
                     iter.next();
-                    text.push(' ');
-                    byte_map.push(orig_off);
+                    if space_at_continuation {
+                        text.push(' ');
+                        byte_map.push(orig_off);
+                    }
                     continue;
                 }
                 if next_ch == '\r' {
@@ -303,8 +325,10 @@ pub fn normalize_for_matching(raw: &str) -> NormalizedText {
                     if let Some((_, '\n')) = clone.peek() {
                         iter.next();
                         iter.next();
-                        text.push(' ');
-                        byte_map.push(orig_off);
+                        if space_at_continuation {
+                            text.push(' ');
+                            byte_map.push(orig_off);
+                        }
                         continue;
                     }
                 }

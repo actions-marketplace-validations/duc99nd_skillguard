@@ -122,23 +122,25 @@ fn compiled_rules() -> &'static [ExfilRule] {
 }
 
 pub(crate) fn check(file: &DiscoveredFile, ctx: &ScanContext, out: &mut Vec<Finding>) {
-    for rule in compiled_rules() {
-        for m in rule
-            .regex
-            .find_iter(&ctx.normalized.text)
-            .take(MAX_FINDINGS_PER_RULE_PER_FILE)
-        {
-            let orig_offset = ctx.normalized.original_offset(m.start());
-            let (line_num, col) = ctx.line_index.line_col(&file.content, orig_offset);
-            let snippet = ctx.line_index.line_text(&file.content, line_num);
-            out.push(make_finding(
-                rule.meta,
-                file,
-                line_num,
-                col,
-                snippet,
-                format!("{}: matched `{}`", rule.meta.title, m.as_str().trim()),
-            ));
+    for view in ctx.command_views() {
+        for rule in compiled_rules() {
+            for m in rule
+                .regex
+                .find_iter(&view.text)
+                .take(MAX_FINDINGS_PER_RULE_PER_FILE)
+            {
+                let orig_offset = view.original_offset(m.start());
+                let (line_num, col) = ctx.line_index.line_col(&file.content, orig_offset);
+                let snippet = ctx.line_index.line_text(&file.content, line_num);
+                out.push(make_finding(
+                    rule.meta,
+                    file,
+                    line_num,
+                    col,
+                    snippet,
+                    format!("{}: matched `{}`", rule.meta.title, m.as_str().trim()),
+                ));
+            }
         }
     }
 }

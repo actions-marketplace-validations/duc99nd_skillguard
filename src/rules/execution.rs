@@ -1,5 +1,6 @@
 use crate::discovery::DiscoveredFile;
 use crate::model::{Category, Finding, RuleMeta, Severity};
+use crate::normalize::NormalizedText;
 use crate::rules::mcp::SG_032;
 use crate::rules::{
     MAX_FINDINGS_PER_RULE_PER_FILE, ScanContext, make_finding, make_finding_with_severity,
@@ -133,27 +134,31 @@ fn compiled_rules() -> &'static [ExecRule] {
 }
 
 pub(crate) fn check(file: &DiscoveredFile, ctx: &ScanContext, out: &mut Vec<Finding>) {
-    for rule in compiled_rules() {
-        for m in rule
-            .regex
-            .find_iter(&ctx.normalized.text)
-            .take(MAX_FINDINGS_PER_RULE_PER_FILE)
-        {
-            let orig_offset = ctx.normalized.original_offset(m.start());
-            let (line_num, col) = ctx.line_index.line_col(&file.content, orig_offset);
-            let snippet = ctx.line_index.line_text(&file.content, line_num);
-            out.push(make_finding(
-                rule.meta,
-                file,
-                line_num,
-                col,
-                snippet,
-                format!("{}: matched `{}`", rule.meta.title, m.as_str().trim()),
-            ));
+    for view in ctx.command_views() {
+        for rule in compiled_rules() {
+            for m in rule
+                .regex
+                .find_iter(&view.text)
+                .take(MAX_FINDINGS_PER_RULE_PER_FILE)
+            {
+                let orig_offset = view.original_offset(m.start());
+                let (line_num, col) = ctx.line_index.line_col(&file.content, orig_offset);
+                let snippet = ctx.line_index.line_text(&file.content, line_num);
+                out.push(make_finding(
+                    rule.meta,
+                    file,
+                    line_num,
+                    col,
+                    snippet,
+                    format!("{}: matched `{}`", rule.meta.title, m.as_str().trim()),
+                ));
+            }
         }
     }
 
-    check_saved_downloads(file, ctx, out);
+    for view in ctx.command_views() {
+        check_saved_downloads(file, ctx, view, out);
+    }
 }
 
 /// Path as the shell would see it, without quotes and a leading `./`.
@@ -165,16 +170,23 @@ fn plain_path(raw: &str) -> &str {
 /// SG-017 for `curl -o a.sh <url>` followed by `bash a.sh`, `. a.sh` or `./a.sh`.
 ///
 /// One pass collects every executed path, so hostile files with many downloads stay linear.
-fn check_saved_downloads(file: &DiscoveredFile, ctx: &ScanContext, out: &mut Vec<Finding>) {
+fn check_saved_downloads(
+    file: &DiscoveredFile,
+    ctx: &ScanContext,
+    view: &NormalizedText,
+    out: &mut Vec<Finding>,
+) {
     static DOWNLOAD: OnceLock<Regex> = OnceLock::new();
     static TARGET: OnceLock<Regex> = OnceLock::new();
     static RUN: OnceLock<Regex> = OnceLock::new();
     static VERIFY: OnceLock<Regex> = OnceLock::new();
 
-    let text = ctx.normalized.text.as_str();
+    let text = view.text.as_str();
     // One download command, up to the end of the line or the next command.
-    let download = DOWNLOAD
-        .get_or_init(|| Regex::new(r"\b(curl|wget)\s[^\n|;&`]*").expect("download command regex"));
+    let download = DOWNLOAD.get_or_init(|| {
+        Regex::new(r#"\b(curl|wget)\s(?:"[^"\n]*"|'[^'\n]*'|[^\n|;&`])*"#)
+            .expect("download command regex")
+    });
     let mut downloads = download.captures_iter(text).peekable();
     if downloads.peek().is_none() {
         return;
@@ -247,7 +259,7 @@ fn check_saved_downloads(file: &DiscoveredFile, ctx: &ScanContext, out: &mut Vec
             Severity::High
         };
 
-        let orig_offset = ctx.normalized.original_offset(command.start());
+        let orig_offset = view.original_offset(command.start());
         let (line_num, col) = ctx.line_index.line_col(&file.content, orig_offset);
         let snippet = ctx.line_index.line_text(&file.content, line_num);
         out.push(make_finding_with_severity(
