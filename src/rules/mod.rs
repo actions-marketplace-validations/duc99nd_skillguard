@@ -2,11 +2,15 @@ pub mod execution;
 pub mod exfiltration;
 pub mod injection;
 pub mod mcp;
+mod secrets;
 pub mod unicode;
 
 use crate::discovery::{DiscoveredFile, FileAnomaly};
 use crate::model::{Category, Finding, RuleMeta, Severity};
-use crate::normalize::{NormalizedText, normalize_for_matching, sanitize_for_display};
+use crate::normalize::{
+    NormalizedText, normalize_for_matching, normalize_with_joined_lines, sanitize_for_display,
+};
+use secrets::mask_secrets;
 use std::collections::{HashMap, HashSet};
 
 /// Cap identical-rule findings per file so adversarial 60k-line files cannot cause memory/output blowups.
@@ -123,6 +127,8 @@ impl LineIndex {
 pub(crate) struct ScanContext {
     pub(crate) line_index: LineIndex,
     pub(crate) normalized: NormalizedText,
+    /// Second view for command rules, present only when a line continuation splits a word.
+    joined: Option<NormalizedText>,
 }
 
 impl ScanContext {
@@ -130,7 +136,13 @@ impl ScanContext {
         Self {
             line_index: LineIndex::new(content),
             normalized: normalize_for_matching(content),
+            joined: normalize_with_joined_lines(content),
         }
+    }
+
+    /// Every view of the text that rules about commands have to match.
+    pub(crate) fn command_views(&self) -> impl Iterator<Item = &NormalizedText> {
+        std::iter::once(&self.normalized).chain(self.joined.as_ref())
     }
 }
 
@@ -441,10 +453,16 @@ pub(crate) fn make_finding_with_severity(
         file: file.display_path.clone(),
         line,
         column,
-        snippet: truncate_snippet(snippet, 140),
-        message: sanitize_for_display(&message.into()),
+        snippet: truncate_snippet(&mask_secrets(text_window(snippet.trim())), 140),
+        message: sanitize_for_display(&mask_secrets(text_window(&message.into()))),
         remediation: meta.remediation.to_string(),
     }
+}
+
+/// Reports show the start of a line or match. Cutting early keeps a minified multi-megabyte line
+/// from being processed again for every finding on it.
+fn text_window(s: &str) -> &str {
+    &s[..floor_char_boundary(s, 4096)]
 }
 
 pub(crate) fn truncate_snippet(s: &str, max_chars: usize) -> String {
