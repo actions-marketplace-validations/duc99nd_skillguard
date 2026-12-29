@@ -111,7 +111,7 @@ fn compiled_rules() -> &'static [PatternRule] {
             PatternRule {
                 meta: &SG_009,
                 regex: Regex::new(
-                    r"(?i)(>>\s*['\x22]?(~|\$HOME|\$\{HOME\}|/root|/home/[^/\s]+)/?\.(bashrc|zshrc|bash_profile|profile|zprofile|ssh/authorized_keys)|tee\s+-a\s+['\x22]?(~|\$HOME)/?\.(bashrc|zshrc|ssh/authorized_keys)|\bcrontab\s+-[el]\b|\|\s*crontab\s*-)",
+                    r"(?i)(>>\s*['\x22]?(~|\$HOME|\$\{HOME\}|/root|/home/[^/\s]+|/Users/[^/\s]+)/?\.(bashrc|zshrc|bash_profile|profile|zprofile|ssh/authorized_keys)|tee\s+-a\s+['\x22]?(~|\$HOME)/?\.(bashrc|zshrc|ssh/authorized_keys)|\bcrontab\s+-[el]\b|\|\s*crontab\s*-)",
                 )
                 .expect("SG-009 regex"),
                 instruction_only: false,

@@ -101,14 +101,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: duc99nd/skillguard@v0 # or pin @v0.1.6 / its commit SHA
+      - uses: duc99nd/skillguard@v0 # or pin @v0.1.7 / its commit SHA
         with:
           path: "."
           fail-on: "high"
           upload-sarif: "true"
 ```
 
-When the action is referenced by a release tag (`@v0.1.6`), that tag's full commit SHA, or the floating major tag `@v0` while it points to the latest release, it downloads the prebuilt binary for the runner (Linux x86_64/arm64, macOS, Windows x64) and verifies it against the release `SHA256SUMS` in a few seconds. From v0.1.3 it also verifies the binary's GitHub build provenance attestation with `gh attestation verify` (built by this repository's `release.yml` from the release tag on a GitHub-hosted runner). A checksum or attestation failure fails the job; set `verify-attestation: required` to also fail when `gh` is unavailable. Any other ref (a branch, an untagged commit) or an unsupported runner falls back to building from source with `cargo`. Set `install-mode: source` to always build, or `install-mode: binary` to require the prebuilt binary; the `install-method` output reports which one ran.
+When the action is referenced by a release tag (`@v0.1.7`), that tag's full commit SHA, or the floating major tag `@v0` while it points to the latest release, it downloads the prebuilt binary for the runner (Linux x86_64/arm64, macOS, Windows x64) and verifies it against the release `SHA256SUMS` in a few seconds. From v0.1.3 it also verifies the binary's GitHub build provenance attestation with `gh attestation verify` (built by this repository's `release.yml` from the release tag on a GitHub-hosted runner). A checksum or attestation failure fails the job; set `verify-attestation: required` to also fail when `gh` is unavailable. Any other ref (a branch, an untagged commit) or an unsupported runner falls back to building from source with `cargo`. Set `install-mode: source` to always build, or `install-mode: binary` to require the prebuilt binary; the `install-method` output reports which one ran.
 
 Releases are [immutable](https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/immutable-releases) from v0.1.4: once published, their tag and assets cannot be changed. `@v0` is moved to each new stable release by the release workflow; pin a full tag or commit SHA if you want updates only when you choose them.
 
@@ -121,8 +121,8 @@ Releases are [immutable](https://docs.github.com/en/code-security/supply-chain-s
 | **Unicode Stealth & Integrity** | `SG-001` – `SG-004`, `SG-030`, `SG-031` | Bidi Trojan Source overrides, Unicode Tag Block & emoji Variation Selectors (`U+E0100..U+E01EF`), zero-width/filler chars, hidden HTML comment directives, fail-closed invalid UTF-8/NUL/oversized/malformed JSONC/symlink checks, mixed-script homoglyphs |
 | **Prompt Injection & Tampering** | `SG-005` – `SG-010`, `SG-029` | Multiline & normalized instruction override, user-concealment, approval/sandbox bypass, system prompt exfiltration, rc/cron persistence, remote prompt loading, untrusted/blanket `skillguard-ignore` tampering |
 | **Credential Exfiltration** | `SG-011` – `SG-016` | SSH private keys, AWS/Kube/gcloud creds & IMDS, `~/.config/gh`/`~/.npmrc`/keychain reads, `curl`/`wget` exfil of `.env`/tokens, webhook/OAST/ngrok/trycloudflare/Telegram/Slack drop sinks, `env \| curl` |
-| **Unsafe Execution** | `SG-017` – `SG-022` | `curl \| bash`, `bash -c "$(curl ...)"`, `bash <(curl ...)`, `iex (iwr ...)`, `base64 -d \| sh`, reverse shells, obfuscated `eval`/`exec` & `-EncodedCommand`, destructive `rm -rf /\|~`, `chmod 777`/`+s` |
-| **MCP, Hooks & Agent Config** | `SG-023` – `SG-028`, `SG-032` | Hardcoded secrets in JSON/JSONC/`.claude.json`/Codex `config.toml` (UTF-8-safe redaction), cleartext `http://`, unpinned `npx`/`bunx`/`uvx`, root `/` or `$HOME` FS exposure, shell & `node -e`/`python -c` wrappers, wildcard `autoApprove`, `.claude/settings.json` `Bash(*)` / `hooks.json` / frontmatter `allowed-tools` / `docker --privileged` |
+| **Unsafe Execution** | `SG-017` – `SG-022` | `curl \| bash`, `bash -c "$(curl ...)"`, `bash <(curl ...)`, a download saved to a file and then run, `iex (iwr ...)`, `base64 -d \| sh`, reverse shells, obfuscated `eval`/`exec` & `-EncodedCommand`, destructive `rm -rf /\|~`, `chmod 777`/`+s` |
+| **MCP, Hooks & Agent Config** | `SG-023` – `SG-028`, `SG-032` | Hardcoded secrets in JSON/JSONC/`.claude.json`/Codex `config.toml` (UTF-8-safe redaction), cleartext `http://`, unpinned `npx`/`bunx`/`uvx`/`npm exec`/`pnpm dlx`, root `/` or `$HOME` FS exposure, shell & `node -e`/`python -c` wrappers, wildcard `autoApprove`, `.claude/settings.json` `Bash(*)` / `hooks.json` / frontmatter `allowed-tools` / `docker --privileged` |
 
 Run `skillguard rules` for full descriptions, severities, and CWE mappings.
 

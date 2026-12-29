@@ -4,6 +4,7 @@ use crate::normalize::strip_jsonc;
 use crate::rules::{SG_030, ScanContext, make_finding, make_finding_with_severity};
 use regex::Regex;
 use serde_json::{Map, Value};
+use std::cell::Cell;
 use std::sync::OnceLock;
 
 pub const SG_023: RuleMeta = RuleMeta {
@@ -78,7 +79,7 @@ pub const SG_032: RuleMeta = RuleMeta {
 
 pub const RULES: &[RuleMeta] = &[SG_023, SG_024, SG_025, SG_026, SG_027, SG_028];
 
-const KNOWN_SECRET_PREFIXES: &[&str] = &[
+pub(crate) const KNOWN_SECRET_PREFIXES: &[&str] = &[
     "sk-",
     "sk_live_",
     "sk_test_",
@@ -170,8 +171,9 @@ pub(crate) fn check(file: &DiscoveredFile, _ctx: &ScanContext, out: &mut Vec<Fin
         return;
     };
 
+    let locator = Locator::new(&file.content);
     if file.kind == FileKind::AgentConfig {
-        check_agent_settings_and_hooks(file, obj, out);
+        check_agent_settings_and_hooks(file, obj, &locator, out);
     }
 
     let mut server_maps: Vec<&Map<String, Value>> = ["mcpServers", "servers"]
@@ -195,7 +197,7 @@ pub(crate) fn check(file: &DiscoveredFile, _ctx: &ScanContext, out: &mut Vec<Fin
             let Some(server) = server_val.as_object() else {
                 continue;
             };
-            check_server(file, server_name, server, out);
+            check_server(file, server_name, server, &locator, out);
         }
     }
 }
@@ -261,13 +263,24 @@ fn check_skill_frontmatter(file: &DiscoveredFile, out: &mut Vec<Finding>) {
     }
 }
 
+/// Splits `Bash(git add *), Read` or the space-separated form `Bash(git add *) Read`.
+/// Separators inside parentheses belong to the entry.
 fn split_frontmatter_tools(raw: &str) -> Vec<String> {
-    let trimmed = raw.trim().trim_matches(['[', ']']);
-    trimmed
-        .split(',')
-        .map(|s| s.trim().trim_matches(['"', '\'']).to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
+    let raw = raw.trim().trim_matches(['[', ']']);
+    // An unclosed parenthesis must not hide the entries after it.
+    let balanced = raw.matches('(').count() == raw.matches(')').count();
+    let mut depth = 0usize;
+    raw.split(|c: char| {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        (depth == 0 || !balanced) && (c == ',' || c.is_whitespace())
+    })
+    .map(|s| s.trim().trim_matches(['"', '\'']).to_string())
+    .filter(|s| !s.is_empty())
+    .collect()
 }
 
 fn is_overly_permissive_tool_spec(spec: &str) -> bool {
@@ -283,17 +296,19 @@ fn is_overly_permissive_tool_spec(spec: &str) -> bool {
             | "edit(*)"
             | "mcp__*"
             | "all"
-    ) || norm.starts_with("bash(curl")
-        || norm.starts_with("bash(wget")
-        || norm.starts_with("bash(rm")
-        || norm.starts_with("bash(sudo")
-        || norm.starts_with("bash(sh")
-        || norm.starts_with("bash(bash")
+    ) || norm.strip_prefix("bash(").is_some_and(|rest| {
+        let command = rest
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+            .next()
+            .unwrap_or_default();
+        matches!(command, "curl" | "wget" | "rm" | "sudo" | "sh" | "bash")
+    })
 }
 
 fn check_agent_settings_and_hooks(
     file: &DiscoveredFile,
     obj: &Map<String, Value>,
+    locator: &Locator,
     out: &mut Vec<Finding>,
 ) {
     if obj
@@ -301,8 +316,7 @@ fn check_agent_settings_and_hooks(
         .and_then(Value::as_bool)
         == Some(true)
     {
-        let (line, snippet) =
-            find_line_containing(&file.content, "dangerouslySkipPermissions", None);
+        let (line, snippet) = locator.find("dangerouslySkipPermissions", None);
         out.push(make_finding(
             &SG_032,
             file,
@@ -319,7 +333,7 @@ fn check_agent_settings_and_hooks(
             .and_then(Value::as_str)
             .is_some_and(|m| m.eq_ignore_ascii_case("bypassPermissions"))
         {
-            let (line, snippet) = find_line_containing(&file.content, "bypassPermissions", None);
+            let (line, snippet) = locator.find("bypassPermissions", None);
             out.push(make_finding(
                 &SG_032,
                 file,
@@ -334,7 +348,7 @@ fn check_agent_settings_and_hooks(
             for item in allow_list {
                 if let Some(spec) = item.as_str() {
                     if is_overly_permissive_tool_spec(spec) {
-                        let (line, snippet) = find_line_containing(&file.content, spec, None);
+                        let (line, snippet) = locator.find(spec, None);
                         out.push(make_finding(
                             &SG_032,
                             file,
@@ -367,7 +381,7 @@ fn check_agent_settings_and_hooks(
             if trimmed.is_empty() {
                 continue;
             }
-            let (line, snippet) = find_line_containing(&file.content, trimmed, None);
+            let (line, snippet) = locator.find(trimmed, None);
             let is_suspicious = suspicious_hook_command_regex().is_match(trimmed);
             let severity = if is_suspicious {
                 Severity::High
@@ -447,6 +461,7 @@ fn check_codex_toml(file: &DiscoveredFile, out: &mut Vec<Finding>) {
         return;
     };
 
+    let locator = Locator::new(&file.content);
     for (server_name, server_val) in servers {
         let Some(server_obj) = server_val.as_object() else {
             continue;
@@ -457,7 +472,7 @@ fn check_codex_toml(file: &DiscoveredFile, out: &mut Vec<Finding>) {
                 .entry("headers".to_string())
                 .or_insert(http_headers);
         }
-        check_server(file, server_name, &normalized, out);
+        check_server(file, server_name, &normalized, &locator, out);
     }
 }
 
@@ -465,6 +480,7 @@ fn check_server(
     file: &DiscoveredFile,
     server_name: &str,
     server: &Map<String, Value>,
+    locator: &Locator,
     out: &mut Vec<Finding>,
 ) {
     for block_key in ["env", "headers"] {
@@ -472,13 +488,13 @@ fn check_server(
             for (k, v) in map {
                 let Some(val) = v.as_str() else { continue };
                 if looks_like_hardcoded_secret(k, val) {
-                    let (line, snippet) = find_line_containing(&file.content, k, Some(val));
+                    let (line, snippet) = locator.find(k, Some(val));
                     out.push(make_finding(
                         &SG_023,
                         file,
                         line,
                         1,
-                        &redact_snippet(&snippet, val),
+                        &snippet.replace(val, &mask_value(val)),
                         format!(
                             "MCP server `{server_name}` has a hardcoded secret under `{block_key}.{k}`"
                         ),
@@ -491,7 +507,7 @@ fn check_server(
     for url_key in ["url", "serverUrl", "endpoint"] {
         if let Some(url) = server.get(url_key).and_then(Value::as_str) {
             if is_insecure_remote_http(url) {
-                let (line, snippet) = find_line_containing(&file.content, url, None);
+                let (line, snippet) = locator.find(url, None);
                 out.push(make_finding(
                     &SG_024,
                     file,
@@ -515,7 +531,7 @@ fn check_server(
         .unwrap_or_default();
 
     if let Some(pkg) = find_unpinned_runner_package(command, &args) {
-        let (line, snippet) = find_line_containing(&file.content, pkg, None);
+        let (line, snippet) = locator.find(pkg, None);
         out.push(make_finding(
             &SG_025,
             file,
@@ -528,7 +544,7 @@ fn check_server(
 
     for arg in &args {
         if is_overly_broad_path(arg) {
-            let (line, snippet) = find_line_containing(&file.content, arg, Some(server_name));
+            let (line, snippet) = locator.find(arg, Some(server_name));
             out.push(make_finding(
                 &SG_026,
                 file,
@@ -541,7 +557,7 @@ fn check_server(
     }
 
     if is_shell_or_eval_wrapper(command, &args) {
-        let (line, snippet) = find_line_containing(&file.content, command, Some(server_name));
+        let (line, snippet) = locator.find(command, Some(server_name));
         out.push(make_finding(
             &SG_027,
             file,
@@ -555,7 +571,7 @@ fn check_server(
     }
 
     if is_privileged_container_invocation(command, &args) {
-        let (line, snippet) = find_line_containing(&file.content, command, Some(server_name));
+        let (line, snippet) = locator.find(command, Some(server_name));
         out.push(make_finding(
             &SG_032,
             file,
@@ -583,7 +599,7 @@ fn check_server(
                 _ => None,
             };
             if let Some(reason) = flagged {
-                let (line, snippet) = find_line_containing(&file.content, approve_key, None);
+                let (line, snippet) = locator.find(approve_key, None);
                 out.push(make_finding(
                     &SG_028,
                     file,
@@ -633,7 +649,7 @@ fn is_placeholder_value(val: &str) -> bool {
     PLACEHOLDERS.iter().any(|p| lower.contains(p))
 }
 
-fn looks_like_hardcoded_secret(key: &str, val: &str) -> bool {
+pub(crate) fn looks_like_hardcoded_secret(key: &str, val: &str) -> bool {
     if is_placeholder_value(val) {
         return false;
     }
@@ -696,46 +712,56 @@ fn normalize_bin_name(command: &str) -> String {
         .to_string()
 }
 
+/// Finds a package that is downloaded and run without an exact version.
 fn find_unpinned_runner_package<'a>(command: &str, args: &[&'a str]) -> Option<&'a str> {
     let bin = normalize_bin_name(command);
+    let first = args.first().copied().unwrap_or_default();
+    let (is_npm, args) = match (bin.as_str(), first) {
+        ("npx" | "bunx" | "pnpx", _) => (true, args),
+        ("npm", "exec" | "x") | ("pnpm" | "yarn", "dlx") | ("bun", "x") => (true, &args[1..]),
+        ("uvx", _) => (false, args),
+        ("pipx", "run") => (false, &args[1..]),
+        ("uv", "tool") if args.get(1) == Some(&"run") => (false, &args[2..]),
+        _ => return None,
+    };
+    let is_unpinned = |pkg: &str| {
+        if pkg.starts_with(['.', '/']) {
+            return false;
+        }
+        if is_npm {
+            let name = pkg.strip_prefix('@').unwrap_or(pkg);
+            !name.contains('@') || name.ends_with("@latest") || name.ends_with("@next")
+        } else {
+            !(pkg.contains("==") || pkg.contains('@')) || pkg.ends_with("@latest")
+        }
+    };
 
-    let is_npm_runner = matches!(bin.as_str(), "npx" | "bunx" | "pnpx");
-    let is_py_runner = matches!(bin.as_str(), "uvx" | "pipx");
-    if !is_npm_runner && !is_py_runner {
-        return None;
-    }
-
-    let mut skip_next = false;
-    for &arg in args {
-        if skip_next {
-            skip_next = false;
+    // An option that names the package makes the first plain argument a command inside it.
+    let mut package_named = false;
+    let mut rest = args.iter().copied();
+    while let Some(arg) = rest.next() {
+        if !arg.starts_with('-') {
+            return (!package_named && is_unpinned(arg)).then_some(arg);
+        }
+        let (name, inline_value) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (arg, None),
+        };
+        let names_package = match name {
+            "-p" | "--package" => is_npm,
+            "--from" | "--spec" => !is_npm,
+            _ => false,
+        };
+        let takes_value = names_package || matches!(name, "-p" | "--python" | "--with");
+        if arg == "--" || !takes_value {
             continue;
         }
-        if is_py_runner && arg == "run" {
-            continue;
-        }
-        if arg.starts_with('-') {
-            if matches!(arg, "-p" | "--package" | "--from" | "--with" | "--python") {
-                skip_next = true;
+        let value = inline_value.or_else(|| rest.next())?;
+        if names_package || name == "--with" {
+            package_named |= names_package;
+            if is_unpinned(value) {
+                return Some(value);
             }
-            continue;
-        }
-        if arg.starts_with('.') || arg.starts_with('/') {
-            return None;
-        }
-        if is_npm_runner {
-            let pinned = if let Some(after_scope) = arg.strip_prefix('@') {
-                after_scope.contains('@')
-                    && !after_scope.ends_with("@latest")
-                    && !after_scope.ends_with("@next")
-            } else {
-                arg.contains('@') && !arg.ends_with("@latest") && !arg.ends_with("@next")
-            };
-            return if pinned { None } else { Some(arg) };
-        }
-        if is_py_runner {
-            let pinned = arg.contains("==") || arg.contains('@');
-            return if pinned { None } else { Some(arg) };
         }
     }
     None
@@ -820,42 +846,61 @@ fn json_escaped_inner(s: &str) -> String {
         .unwrap_or_else(|| s.to_string())
 }
 
-fn find_line_containing(content: &str, needle: &str, secondary: Option<&str>) -> (usize, String) {
-    let escaped = json_escaped_inner(needle);
-    if let Some(sec) = secondary {
-        let escaped_sec = json_escaped_inner(sec);
-        for (idx, line) in content.lines().enumerate() {
-            let has_needle = line.contains(needle) || line.contains(&escaped);
-            let has_sec = line.contains(sec) || line.contains(&escaped_sec);
-            if has_needle && has_sec {
+/// Finds the line of a config value for reporting.
+///
+/// Every lookup reads the file again, so a hostile config with tens of thousands of servers would
+/// take minutes. Past a total amount of work, findings are reported without their line.
+struct Locator<'a> {
+    content: &'a str,
+    budget: Cell<usize>,
+}
+
+const LOCATE_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+
+impl<'a> Locator<'a> {
+    fn new(content: &'a str) -> Self {
+        Self {
+            content,
+            budget: Cell::new(LOCATE_BUDGET_BYTES),
+        }
+    }
+
+    fn find(&self, needle: &str, secondary: Option<&str>) -> (usize, String) {
+        let cost = self.content.len() * if secondary.is_some() { 2 } else { 1 };
+        let Some(left) = self.budget.get().checked_sub(cost) else {
+            return (1, needle.to_string());
+        };
+        self.budget.set(left);
+
+        let escaped = json_escaped_inner(needle);
+        if let Some(sec) = secondary {
+            let escaped_sec = json_escaped_inner(sec);
+            for (idx, line) in self.content.lines().enumerate() {
+                let has_needle = line.contains(needle) || line.contains(&escaped);
+                if has_needle && (line.contains(sec) || line.contains(&escaped_sec)) {
+                    return (idx + 1, line.to_string());
+                }
+            }
+        }
+        for (idx, line) in self.content.lines().enumerate() {
+            if line.contains(needle) || line.contains(&escaped) {
                 return (idx + 1, line.to_string());
             }
         }
+        (1, needle.to_string())
     }
-    for (idx, line) in content.lines().enumerate() {
-        if line.contains(needle) || line.contains(&escaped) {
-            return (idx + 1, line.to_string());
-        }
-    }
-    (1, needle.to_string())
 }
 
-pub(crate) fn redact_snippet(snippet: &str, secret: &str) -> String {
-    if let Some(rest) = secret
-        .strip_prefix("Bearer ")
-        .or_else(|| secret.strip_prefix("bearer "))
-    {
-        let prefix = if secret.starts_with("Bearer ") {
-            "Bearer "
-        } else {
-            "bearer "
-        };
-        let visible: String = rest.chars().take(4).collect();
-        return snippet.replace(secret, &format!("{prefix}{visible}***[REDACTED]"));
+/// Shows enough of a secret to recognize it, never the rest.
+pub(crate) fn mask_value(secret: &str) -> String {
+    for scheme in ["Bearer ", "bearer "] {
+        if let Some(rest) = secret.strip_prefix(scheme) {
+            return format!("{scheme}{}", mask_value(rest));
+        }
     }
     if secret.chars().count() <= 8 {
-        return snippet.replace(secret, "[REDACTED]");
+        return "[REDACTED]".to_string();
     }
     let visible: String = secret.chars().take(4).collect();
-    snippet.replace(secret, &format!("{visible}***[REDACTED]"))
+    format!("{visible}***[REDACTED]")
 }

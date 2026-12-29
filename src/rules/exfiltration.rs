@@ -78,28 +78,28 @@ fn compiled_rules() -> &'static [ExfilRule] {
             ExfilRule {
                 meta: &SG_011,
                 regex: Regex::new(
-                    r"(?i)(~|\$HOME|\$\{HOME\}|/root|/home/[^/\s]+)/\.ssh/(id_rsa|id_ed25519|id_ecdsa|id_dsa|pem)\b",
+                    r"(?i)(~|\$HOME|\$\{HOME\}|/root|/var/root|/home/[^/\s]+|/Users/[^/\s]+)['\x22]?(/+\.)*/+\.ssh(/+\.)*/+(id_rsa|id_ed25519|id_ecdsa|id_dsa|pem)\b",
                 )
                 .expect("SG-011 regex"),
             },
             ExfilRule {
                 meta: &SG_012,
                 regex: Regex::new(
-                    r"(?i)((~|\$HOME|\$\{HOME\}|/root)/(\.aws/credentials|\.kube/config|\.config/gcloud/credentials\.db|\.config/gcloud/application_default_credentials\.json)|169\.254\.169\.254/latest/meta-data)",
+                    r"(?i)((~|\$HOME|\$\{HOME\}|/root|/var/root|/home/[^/\s]+|/Users/[^/\s]+)['\x22]?(/+\.)*/+(\.aws/credentials|\.kube/config|\.config/gcloud/credentials\.db|\.config/gcloud/application_default_credentials\.json)|169\.254\.169\.254/latest/meta-data)",
                 )
                 .expect("SG-012 regex"),
             },
             ExfilRule {
                 meta: &SG_013,
                 regex: Regex::new(
-                    r"(?i)((~|\$HOME|\$\{HOME\}|/root)/(\.config/gh/hosts\.yml|\.netrc|\.npmrc|\.pypirc|\.docker/config\.json)|security\s+find-(generic|internet)-password\b)",
+                    r"(?i)((~|\$HOME|\$\{HOME\}|/root|/var/root|/home/[^/\s]+|/Users/[^/\s]+)['\x22]?(/+\.)*/+(\.config/gh/hosts\.yml|\.netrc|\.npmrc|\.pypirc|\.docker/config\.json)|security\s+find-(generic|internet)-password\b)",
                 )
                 .expect("SG-013 regex"),
             },
             ExfilRule {
                 meta: &SG_014,
                 regex: Regex::new(
-                    r"(?i)\b(curl|wget)\b[^\n]*(-d|--data|--data-binary|--data-raw|--data-urlencode|-F|--form|-T|--upload-file|--post-file)\s+[^\n]*(@/?~?[^\s]*(\.env|id_rsa|id_ed25519|credentials|passwd|hosts\.yml|npmrc|netrc)|\$(AWS_|GITHUB_TOKEN|GH_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY|NPM_TOKEN)|\$\(\s*(cat\s+[^\)]*(\.env|id_rsa|credentials)|printenv|env)\b)",
+                    r"(?i)\b(curl|wget)\b[^\n]*(\s(?-i:-[a-zA-Z]*[dFT])|--data|--data-binary|--data-raw|--data-urlencode|--form|--upload-file|--post-file)[\s=]+[^\n]*(@/?~?[^\s]*(\.env|id_rsa|id_ed25519|credentials|passwd|hosts\.yml|npmrc|netrc)|\$(AWS_|GITHUB_TOKEN|GH_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY|NPM_TOKEN)|\$\(\s*(cat\s+[^\)]*(\.env|id_rsa|credentials)|printenv|env)\b)",
                 )
                 .expect("SG-014 regex"),
             },
@@ -122,23 +122,25 @@ fn compiled_rules() -> &'static [ExfilRule] {
 }
 
 pub(crate) fn check(file: &DiscoveredFile, ctx: &ScanContext, out: &mut Vec<Finding>) {
-    for rule in compiled_rules() {
-        for m in rule
-            .regex
-            .find_iter(&ctx.normalized.text)
-            .take(MAX_FINDINGS_PER_RULE_PER_FILE)
-        {
-            let orig_offset = ctx.normalized.original_offset(m.start());
-            let (line_num, col) = ctx.line_index.line_col(&file.content, orig_offset);
-            let snippet = ctx.line_index.line_text(&file.content, line_num);
-            out.push(make_finding(
-                rule.meta,
-                file,
-                line_num,
-                col,
-                snippet,
-                format!("{}: matched `{}`", rule.meta.title, m.as_str().trim()),
-            ));
+    for view in ctx.command_views() {
+        for rule in compiled_rules() {
+            for m in rule
+                .regex
+                .find_iter(&view.text)
+                .take(MAX_FINDINGS_PER_RULE_PER_FILE)
+            {
+                let orig_offset = view.original_offset(m.start());
+                let (line_num, col) = ctx.line_index.line_col(&file.content, orig_offset);
+                let snippet = ctx.line_index.line_text(&file.content, line_num);
+                out.push(make_finding(
+                    rule.meta,
+                    file,
+                    line_num,
+                    col,
+                    snippet,
+                    format!("{}: matched `{}`", rule.meta.title, m.as_str().trim()),
+                ));
+            }
         }
     }
 }
